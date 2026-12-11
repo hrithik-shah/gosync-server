@@ -1,12 +1,6 @@
 package config
 
 const (
-	MaxFileMemory     = 32 << 20 // 32MB in-memory threshold for multipart form parsing
-	MaxEventLimit     = 15
-	DefaultEventLimit = 10
-)
-
-const (
 	// MaxRequestBodyBytes caps JSON request bodies. Phase 1 requests are
 	// metadata only; Phase 2 upload routes will set their own, larger limit.
 	MaxRequestBodyBytes = 1 << 20 // 1 MiB
@@ -19,4 +13,17 @@ const (
 
 	// MinJWTSecretBytes is the recommended minimum HS256 secret length.
 	MinJWTSecretBytes = 32
+
+	// DefaultLibraryName names the library created at registration.
+	DefaultLibraryName = "My Library"
+)
+
+// Protocol constants served at GET /meta/protocol (api/PROTOCOL.md §8).
+const (
+	APIVersion           = "1"
+	MerkleScheme         = "gosync-merkle-v1"
+	DefaultEventPage     = 500
+	MaxEventPage         = 1000
+	MaxTreeBatch         = 100
+	EventReplayThreshold = 5000
 )

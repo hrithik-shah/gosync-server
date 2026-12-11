@@ -6,6 +6,7 @@ var Defaults = Config{
 	port:        "8080",
 	environment: "development",
 	logLevel:    "info",
+	logFormat:   "text",
 
 	accessTokenTimeout:  time.Minute * 15,    // 15m
 	refreshTokenTimeout: time.Hour * 24 * 14, // 14d

@@ -30,167 +30,10 @@ func newDevice(db *gorm.DB, opts ...gen.DOOption) device {
 	_device.ID = field.NewField(tableName, "id")
 	_device.UserID = field.NewField(tableName, "user_id")
 	_device.Name = field.NewString(tableName, "name")
-	_device.LastSyncAt = field.NewTime(tableName, "last_sync_at")
-	_device.LastRootHash = field.NewString(tableName, "last_root_hash")
+	_device.Platform = field.NewString(tableName, "platform")
 	_device.CreatedAt = field.NewTime(tableName, "created_at")
-	_device.User = deviceBelongsToUser{
-		db: db.Session(&gorm.Session{}),
-
-		RelationField: field.NewRelation("User", "models.User"),
-		RootDirectory: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			Parent struct {
-				field.RelationField
-			}
-			Children struct {
-				field.RelationField
-			}
-			Files struct {
-				field.RelationField
-				File struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}
-		}{
-			RelationField: field.NewRelation("User.RootDirectory", "models.Directory"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.User", "models.User"),
-			},
-			Parent: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Parent", "models.Directory"),
-			},
-			Children: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Children", "models.Directory"),
-			},
-			Files: struct {
-				field.RelationField
-				File struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Files", "models.FileVersion"),
-				File: struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}{
-					RelationField: field.NewRelation("User.RootDirectory.Files.File", "models.File"),
-					User: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.User", "models.User"),
-					},
-					CurrentVersion: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.CurrentVersion", "models.FileVersion"),
-					},
-					Versions: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.Versions", "models.FileVersion"),
-					},
-				},
-				Directory: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("User.RootDirectory.Files.Directory", "models.Directory"),
-				},
-			},
-		},
-		Devices: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-		}{
-			RelationField: field.NewRelation("User.Devices", "models.Device"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Devices.User", "models.User"),
-			},
-		},
-		Directories: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("User.Directories", "models.Directory"),
-		},
-		Files: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("User.Files", "models.File"),
-		},
-		Events: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			File struct {
-				field.RelationField
-			}
-			Directory struct {
-				field.RelationField
-			}
-		}{
-			RelationField: field.NewRelation("User.Events", "models.Event"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.User", "models.User"),
-			},
-			File: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.File", "models.File"),
-			},
-			Directory: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.Directory", "models.Directory"),
-			},
-		},
-	}
+	_device.LastSeenAt = field.NewTime(tableName, "last_seen_at")
+	_device.RevokedAt = field.NewTime(tableName, "revoked_at")
 
 	_device.fillFieldMap()
 
@@ -200,14 +43,14 @@ func newDevice(db *gorm.DB, opts ...gen.DOOption) device {
 type device struct {
 	deviceDo deviceDo
 
-	ALL          field.Asterisk
-	ID           field.Field
-	UserID       field.Field
-	Name         field.String
-	LastSyncAt   field.Time
-	LastRootHash field.String
-	CreatedAt    field.Time
-	User         deviceBelongsToUser
+	ALL        field.Asterisk
+	ID         field.Field
+	UserID     field.Field
+	Name       field.String
+	Platform   field.String
+	CreatedAt  field.Time
+	LastSeenAt field.Time
+	RevokedAt  field.Time
 
 	fieldMap map[string]field.Expr
 }
@@ -227,9 +70,10 @@ func (d *device) updateTableName(table string) *device {
 	d.ID = field.NewField(table, "id")
 	d.UserID = field.NewField(table, "user_id")
 	d.Name = field.NewString(table, "name")
-	d.LastSyncAt = field.NewTime(table, "last_sync_at")
-	d.LastRootHash = field.NewString(table, "last_root_hash")
+	d.Platform = field.NewString(table, "platform")
 	d.CreatedAt = field.NewTime(table, "created_at")
+	d.LastSeenAt = field.NewTime(table, "last_seen_at")
+	d.RevokedAt = field.NewTime(table, "revoked_at")
 
 	d.fillFieldMap()
 
@@ -258,10 +102,10 @@ func (d *device) fillFieldMap() {
 	d.fieldMap["id"] = d.ID
 	d.fieldMap["user_id"] = d.UserID
 	d.fieldMap["name"] = d.Name
-	d.fieldMap["last_sync_at"] = d.LastSyncAt
-	d.fieldMap["last_root_hash"] = d.LastRootHash
+	d.fieldMap["platform"] = d.Platform
 	d.fieldMap["created_at"] = d.CreatedAt
-
+	d.fieldMap["last_seen_at"] = d.LastSeenAt
+	d.fieldMap["revoked_at"] = d.RevokedAt
 }
 
 func (d device) clone(db *gorm.DB) device {
@@ -272,132 +116,6 @@ func (d device) clone(db *gorm.DB) device {
 func (d device) replaceDB(db *gorm.DB) device {
 	d.deviceDo.ReplaceDB(db)
 	return d
-}
-
-type deviceBelongsToUser struct {
-	db *gorm.DB
-
-	field.RelationField
-
-	RootDirectory struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-		Parent struct {
-			field.RelationField
-		}
-		Children struct {
-			field.RelationField
-		}
-		Files struct {
-			field.RelationField
-			File struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-				CurrentVersion struct {
-					field.RelationField
-				}
-				Versions struct {
-					field.RelationField
-				}
-			}
-			Directory struct {
-				field.RelationField
-			}
-		}
-	}
-	Devices struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-	}
-	Directories struct {
-		field.RelationField
-	}
-	Files struct {
-		field.RelationField
-	}
-	Events struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-		File struct {
-			field.RelationField
-		}
-		Directory struct {
-			field.RelationField
-		}
-	}
-}
-
-func (a deviceBelongsToUser) Where(conds ...field.Expr) *deviceBelongsToUser {
-	if len(conds) == 0 {
-		return &a
-	}
-
-	exprs := make([]clause.Expression, 0, len(conds))
-	for _, cond := range conds {
-		exprs = append(exprs, cond.BeCond().(clause.Expression))
-	}
-	a.db = a.db.Clauses(clause.Where{Exprs: exprs})
-	return &a
-}
-
-func (a deviceBelongsToUser) WithContext(ctx context.Context) *deviceBelongsToUser {
-	a.db = a.db.WithContext(ctx)
-	return &a
-}
-
-func (a deviceBelongsToUser) Session(session *gorm.Session) *deviceBelongsToUser {
-	a.db = a.db.Session(session)
-	return &a
-}
-
-func (a deviceBelongsToUser) Model(m *models.Device) *deviceBelongsToUserTx {
-	return &deviceBelongsToUserTx{a.db.Model(m).Association(a.Name())}
-}
-
-type deviceBelongsToUserTx struct{ tx *gorm.Association }
-
-func (a deviceBelongsToUserTx) Find() (result *models.User, err error) {
-	return result, a.tx.Find(&result)
-}
-
-func (a deviceBelongsToUserTx) Append(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Append(targetValues...)
-}
-
-func (a deviceBelongsToUserTx) Replace(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Replace(targetValues...)
-}
-
-func (a deviceBelongsToUserTx) Delete(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Delete(targetValues...)
-}
-
-func (a deviceBelongsToUserTx) Clear() error {
-	return a.tx.Clear()
-}
-
-func (a deviceBelongsToUserTx) Count() int64 {
-	return a.tx.Count()
 }
 
 type deviceDo struct{ gen.DO }

@@ -8,34 +8,17 @@ import (
 	"github.com/google/uuid"
 
 	"gosync/internal/api/apperror"
+	"gosync/internal/models"
 )
 
 // Role is a user's access level in a library.
-type Role string
+type Role = models.Role
 
 const (
-	RoleReader Role = "reader"
-	RoleWriter Role = "writer"
-	RoleOwner  Role = "owner"
+	RoleReader = models.RoleReader
+	RoleWriter = models.RoleWriter
+	RoleOwner  = models.RoleOwner
 )
-
-func (r Role) rank() int {
-	switch r {
-	case RoleReader:
-		return 1
-	case RoleWriter:
-		return 2
-	case RoleOwner:
-		return 3
-	default:
-		return 0
-	}
-}
-
-// AtLeast reports whether r grants at least the access of min.
-func (r Role) AtLeast(min Role) bool {
-	return r.rank() > 0 && r.rank() >= min.rank()
-}
 
 // LibraryAuthorizer returns userID's role in libraryID. It returns
 // apperror.NotFound when the library doesn't exist or the user has no

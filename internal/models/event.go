@@ -4,43 +4,36 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/datatypes"
 )
 
 type EventType string
 
+// Event types from api/openapi.yaml (Event.type). Adding one needs a
+// migration that extends the events.type CHECK constraint.
 const (
-	EventTypeCreate EventType = "create"
-	EventTypeUpdate EventType = "update"
-	EventTypeDelete EventType = "delete"
-	EventTypeMove   EventType = "move"
+	EventDirCreated     EventType = "dir_created"
+	EventDirRenamed     EventType = "dir_renamed"
+	EventDirMoved       EventType = "dir_moved"
+	EventDirDeleted     EventType = "dir_deleted"
+	EventDirRestored    EventType = "dir_restored"
+	EventFileCreated    EventType = "file_created"
+	EventFileRenamed    EventType = "file_renamed"
+	EventFileMoved      EventType = "file_moved"
+	EventFileDeleted    EventType = "file_deleted"
+	EventFileRestored   EventType = "file_restored"
+	EventVersionCreated EventType = "version_created"
 )
 
-func (t EventType) IsValid() bool {
-	switch t {
-	case EventTypeCreate, EventTypeUpdate, EventTypeDelete, EventTypeMove:
-		return true
-	default:
-		return false
-	}
-}
-
+// Event is one entry in a library's log. (LibraryID, Seq) is the key.
 type Event struct {
-	ID uint64 `gorm:"primaryKey;autoIncrement"`
-
-	UserID uuid.UUID `gorm:"type:uuid;not null"`
-
-	Type EventType `gorm:"type:event_type;not null"`
-
-	FileID      *uuid.UUID `gorm:"type:uuid"`
-	DirectoryID *uuid.UUID `gorm:"type:uuid"`
-
-	CreatedAt time.Time `gorm:"autoCreateTime;not null"`
-
-	User      User       `gorm:"foreignKey:UserID;constraint:fk_events_user,deferrable:initially deferred"`
-	File      *File      `gorm:"foreignKey:FileID;constraint:fk_events_file,deferrable:initially deferred"`
-	Directory *Directory `gorm:"foreignKey:DirectoryID;constraint:fk_events_directory,deferrable:initially deferred"`
-}
-
-func (Event) ForeignKeys() []string {
-	return []string{"User", "File", "Directory"}
+	LibraryID uuid.UUID `gorm:"type:uuid;primaryKey"`
+	Seq       int64     `gorm:"primaryKey;autoIncrement:false"`
+	Type      EventType
+	FileID    *uuid.UUID `gorm:"type:uuid"`
+	DirID     *uuid.UUID `gorm:"type:uuid"`
+	VersionID *uuid.UUID `gorm:"type:uuid"`
+	DeviceID  *uuid.UUID `gorm:"type:uuid"` // nil for server-originated events
+	Payload   datatypes.JSON
+	CreatedAt time.Time
 }

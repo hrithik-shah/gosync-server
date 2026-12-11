@@ -1,10 +1,53 @@
-.PHONY: swag migrate gen
-swag:
-	swag init -g cmd/server/main.go
-	swagger generate markdown -f ./docs/swagger.yaml --output=./docs/api_docs.md
+# Local development. Variables from .env (see .env.example) are loaded and
+# exported, so targets use the same settings as docker compose.
+-include .env
+export
 
-migrate:
-	go run ./cmd/migrate
+APP_PORT ?= 8080
+TEST_DATABASE_URL ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable
 
-gen:
+.PHONY: help build run test test-integration lint migrate migrate-status gen db-up up down logs smoke
+
+help: ## List targets
+	@grep -hE '^[a-z-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
+
+build: ## Build the server and migrate binaries into bin/
+	go build -o bin/gosync ./cmd/server
+	go build -o bin/gosync-migrate ./cmd/migrate
+
+run: db-up migrate ## Run the server locally against the compose database
+	go run ./cmd/server
+
+test: ## Unit tests (database tests are skipped)
+	go test -race ./...
+
+test-integration: db-up ## All tests, including those that need Postgres
+	GOSYNC_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' GOSYNC_REQUIRE_TEST_DB=1 go test -race ./...
+
+lint: ## gofmt and go vet
+	@test -z "$$(gofmt -l .)" || (echo "gofmt needed on:"; gofmt -l .; exit 1)
+	go vet ./...
+
+migrate: ## Apply pending migrations to the local database
+	go run ./cmd/migrate up
+
+migrate-status: ## Show migration status
+	go run ./cmd/migrate status
+
+gen: ## Regenerate internal/api/repository from the models (needs a migrated database)
 	go run ./cmd/gen
+
+db-up: ## Start only Postgres
+	docker compose up -d --wait postgres
+
+up: ## Build and start Postgres, migrations and the server
+	docker compose up -d --build --wait
+
+down: ## Stop the stack (keeps the database volume)
+	docker compose down
+
+logs: ## Follow the server's logs
+	docker compose logs -f app
+
+smoke: ## Smoke-test a running server (default http://localhost:$APP_PORT)
+	scripts/smoke.sh http://localhost:$(APP_PORT)

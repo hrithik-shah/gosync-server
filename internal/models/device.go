@@ -7,23 +7,24 @@ import (
 )
 
 type Device struct {
-	ID     uuid.UUID `gorm:"type:uuid;primaryKey"`
-	UserID uuid.UUID `gorm:"type:uuid;not null"`
+	ID       uuid.UUID `gorm:"type:uuid;primaryKey"` // client-generated
+	UserID   uuid.UUID `gorm:"type:uuid"`
+	Name     string
+	Platform string // macos, ios, web, cli or other
 
-	Name string `gorm:"not null"`
-
-	LastSyncAt   *time.Time
-	LastRootHash string
-
-	CreatedAt time.Time `gorm:"autoCreateTime;not null"`
+	CreatedAt  time.Time
+	LastSeenAt *time.Time
 
 	// RevokedAt is set when the user revokes the device. Requests that
 	// carry a revoked device's X-Device-ID are rejected.
 	RevokedAt *time.Time
-
-	User User `gorm:"foreignKey:UserID;constraint:fk_devices_user,deferrable:initially deferred"`
 }
 
-func (Device) ForeignKeys() []string {
-	return []string{"User"}
+// DeviceSyncState records how far a device has applied a library.
+type DeviceSyncState struct {
+	DeviceID  uuid.UUID `gorm:"type:uuid;primaryKey"`
+	LibraryID uuid.UUID `gorm:"type:uuid;primaryKey"`
+	AckedSeq  int64
+	RootHash  string
+	UpdatedAt time.Time
 }

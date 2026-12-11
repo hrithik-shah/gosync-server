@@ -27,182 +27,15 @@ func newEvent(db *gorm.DB, opts ...gen.DOOption) event {
 
 	tableName := _event.eventDo.TableName()
 	_event.ALL = field.NewAsterisk(tableName)
-	_event.ID = field.NewUint64(tableName, "id")
-	_event.UserID = field.NewField(tableName, "user_id")
+	_event.LibraryID = field.NewField(tableName, "library_id")
+	_event.Seq = field.NewInt64(tableName, "seq")
 	_event.Type = field.NewString(tableName, "type")
 	_event.FileID = field.NewField(tableName, "file_id")
-	_event.DirectoryID = field.NewField(tableName, "directory_id")
+	_event.DirID = field.NewField(tableName, "dir_id")
+	_event.VersionID = field.NewField(tableName, "version_id")
+	_event.DeviceID = field.NewField(tableName, "device_id")
+	_event.Payload = field.NewField(tableName, "payload")
 	_event.CreatedAt = field.NewTime(tableName, "created_at")
-	_event.User = eventBelongsToUser{
-		db: db.Session(&gorm.Session{}),
-
-		RelationField: field.NewRelation("User", "models.User"),
-		RootDirectory: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			Parent struct {
-				field.RelationField
-			}
-			Children struct {
-				field.RelationField
-			}
-			Files struct {
-				field.RelationField
-				File struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}
-		}{
-			RelationField: field.NewRelation("User.RootDirectory", "models.Directory"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.User", "models.User"),
-			},
-			Parent: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Parent", "models.Directory"),
-			},
-			Children: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Children", "models.Directory"),
-			},
-			Files: struct {
-				field.RelationField
-				File struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Files", "models.FileVersion"),
-				File: struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}{
-					RelationField: field.NewRelation("User.RootDirectory.Files.File", "models.File"),
-					User: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.User", "models.User"),
-					},
-					CurrentVersion: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.CurrentVersion", "models.FileVersion"),
-					},
-					Versions: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.Versions", "models.FileVersion"),
-					},
-				},
-				Directory: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("User.RootDirectory.Files.Directory", "models.Directory"),
-				},
-			},
-		},
-		Devices: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-		}{
-			RelationField: field.NewRelation("User.Devices", "models.Device"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Devices.User", "models.User"),
-			},
-		},
-		Directories: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("User.Directories", "models.Directory"),
-		},
-		Files: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("User.Files", "models.File"),
-		},
-		Events: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			File struct {
-				field.RelationField
-			}
-			Directory struct {
-				field.RelationField
-			}
-		}{
-			RelationField: field.NewRelation("User.Events", "models.Event"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.User", "models.User"),
-			},
-			File: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.File", "models.File"),
-			},
-			Directory: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.Directory", "models.Directory"),
-			},
-		},
-	}
-
-	_event.File = eventBelongsToFile{
-		db: db.Session(&gorm.Session{}),
-
-		RelationField: field.NewRelation("File", "models.File"),
-	}
-
-	_event.Directory = eventBelongsToDirectory{
-		db: db.Session(&gorm.Session{}),
-
-		RelationField: field.NewRelation("Directory", "models.Directory"),
-	}
 
 	_event.fillFieldMap()
 
@@ -212,18 +45,16 @@ func newEvent(db *gorm.DB, opts ...gen.DOOption) event {
 type event struct {
 	eventDo eventDo
 
-	ALL         field.Asterisk
-	ID          field.Uint64
-	UserID      field.Field
-	Type        field.String
-	FileID      field.Field
-	DirectoryID field.Field
-	CreatedAt   field.Time
-	User        eventBelongsToUser
-
-	File eventBelongsToFile
-
-	Directory eventBelongsToDirectory
+	ALL       field.Asterisk
+	LibraryID field.Field
+	Seq       field.Int64
+	Type      field.String
+	FileID    field.Field
+	DirID     field.Field
+	VersionID field.Field
+	DeviceID  field.Field
+	Payload   field.Field
+	CreatedAt field.Time
 
 	fieldMap map[string]field.Expr
 }
@@ -240,11 +71,14 @@ func (e event) As(alias string) *event {
 
 func (e *event) updateTableName(table string) *event {
 	e.ALL = field.NewAsterisk(table)
-	e.ID = field.NewUint64(table, "id")
-	e.UserID = field.NewField(table, "user_id")
+	e.LibraryID = field.NewField(table, "library_id")
+	e.Seq = field.NewInt64(table, "seq")
 	e.Type = field.NewString(table, "type")
 	e.FileID = field.NewField(table, "file_id")
-	e.DirectoryID = field.NewField(table, "directory_id")
+	e.DirID = field.NewField(table, "dir_id")
+	e.VersionID = field.NewField(table, "version_id")
+	e.DeviceID = field.NewField(table, "device_id")
+	e.Payload = field.NewField(table, "payload")
 	e.CreatedAt = field.NewTime(table, "created_at")
 
 	e.fillFieldMap()
@@ -271,13 +105,15 @@ func (e *event) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 
 func (e *event) fillFieldMap() {
 	e.fieldMap = make(map[string]field.Expr, 9)
-	e.fieldMap["id"] = e.ID
-	e.fieldMap["user_id"] = e.UserID
+	e.fieldMap["library_id"] = e.LibraryID
+	e.fieldMap["seq"] = e.Seq
 	e.fieldMap["type"] = e.Type
 	e.fieldMap["file_id"] = e.FileID
-	e.fieldMap["directory_id"] = e.DirectoryID
+	e.fieldMap["dir_id"] = e.DirID
+	e.fieldMap["version_id"] = e.VersionID
+	e.fieldMap["device_id"] = e.DeviceID
+	e.fieldMap["payload"] = e.Payload
 	e.fieldMap["created_at"] = e.CreatedAt
-
 }
 
 func (e event) clone(db *gorm.DB) event {
@@ -288,274 +124,6 @@ func (e event) clone(db *gorm.DB) event {
 func (e event) replaceDB(db *gorm.DB) event {
 	e.eventDo.ReplaceDB(db)
 	return e
-}
-
-type eventBelongsToUser struct {
-	db *gorm.DB
-
-	field.RelationField
-
-	RootDirectory struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-		Parent struct {
-			field.RelationField
-		}
-		Children struct {
-			field.RelationField
-		}
-		Files struct {
-			field.RelationField
-			File struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-				CurrentVersion struct {
-					field.RelationField
-				}
-				Versions struct {
-					field.RelationField
-				}
-			}
-			Directory struct {
-				field.RelationField
-			}
-		}
-	}
-	Devices struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-	}
-	Directories struct {
-		field.RelationField
-	}
-	Files struct {
-		field.RelationField
-	}
-	Events struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-		File struct {
-			field.RelationField
-		}
-		Directory struct {
-			field.RelationField
-		}
-	}
-}
-
-func (a eventBelongsToUser) Where(conds ...field.Expr) *eventBelongsToUser {
-	if len(conds) == 0 {
-		return &a
-	}
-
-	exprs := make([]clause.Expression, 0, len(conds))
-	for _, cond := range conds {
-		exprs = append(exprs, cond.BeCond().(clause.Expression))
-	}
-	a.db = a.db.Clauses(clause.Where{Exprs: exprs})
-	return &a
-}
-
-func (a eventBelongsToUser) WithContext(ctx context.Context) *eventBelongsToUser {
-	a.db = a.db.WithContext(ctx)
-	return &a
-}
-
-func (a eventBelongsToUser) Session(session *gorm.Session) *eventBelongsToUser {
-	a.db = a.db.Session(session)
-	return &a
-}
-
-func (a eventBelongsToUser) Model(m *models.Event) *eventBelongsToUserTx {
-	return &eventBelongsToUserTx{a.db.Model(m).Association(a.Name())}
-}
-
-type eventBelongsToUserTx struct{ tx *gorm.Association }
-
-func (a eventBelongsToUserTx) Find() (result *models.User, err error) {
-	return result, a.tx.Find(&result)
-}
-
-func (a eventBelongsToUserTx) Append(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Append(targetValues...)
-}
-
-func (a eventBelongsToUserTx) Replace(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Replace(targetValues...)
-}
-
-func (a eventBelongsToUserTx) Delete(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Delete(targetValues...)
-}
-
-func (a eventBelongsToUserTx) Clear() error {
-	return a.tx.Clear()
-}
-
-func (a eventBelongsToUserTx) Count() int64 {
-	return a.tx.Count()
-}
-
-type eventBelongsToFile struct {
-	db *gorm.DB
-
-	field.RelationField
-}
-
-func (a eventBelongsToFile) Where(conds ...field.Expr) *eventBelongsToFile {
-	if len(conds) == 0 {
-		return &a
-	}
-
-	exprs := make([]clause.Expression, 0, len(conds))
-	for _, cond := range conds {
-		exprs = append(exprs, cond.BeCond().(clause.Expression))
-	}
-	a.db = a.db.Clauses(clause.Where{Exprs: exprs})
-	return &a
-}
-
-func (a eventBelongsToFile) WithContext(ctx context.Context) *eventBelongsToFile {
-	a.db = a.db.WithContext(ctx)
-	return &a
-}
-
-func (a eventBelongsToFile) Session(session *gorm.Session) *eventBelongsToFile {
-	a.db = a.db.Session(session)
-	return &a
-}
-
-func (a eventBelongsToFile) Model(m *models.Event) *eventBelongsToFileTx {
-	return &eventBelongsToFileTx{a.db.Model(m).Association(a.Name())}
-}
-
-type eventBelongsToFileTx struct{ tx *gorm.Association }
-
-func (a eventBelongsToFileTx) Find() (result *models.File, err error) {
-	return result, a.tx.Find(&result)
-}
-
-func (a eventBelongsToFileTx) Append(values ...*models.File) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Append(targetValues...)
-}
-
-func (a eventBelongsToFileTx) Replace(values ...*models.File) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Replace(targetValues...)
-}
-
-func (a eventBelongsToFileTx) Delete(values ...*models.File) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Delete(targetValues...)
-}
-
-func (a eventBelongsToFileTx) Clear() error {
-	return a.tx.Clear()
-}
-
-func (a eventBelongsToFileTx) Count() int64 {
-	return a.tx.Count()
-}
-
-type eventBelongsToDirectory struct {
-	db *gorm.DB
-
-	field.RelationField
-}
-
-func (a eventBelongsToDirectory) Where(conds ...field.Expr) *eventBelongsToDirectory {
-	if len(conds) == 0 {
-		return &a
-	}
-
-	exprs := make([]clause.Expression, 0, len(conds))
-	for _, cond := range conds {
-		exprs = append(exprs, cond.BeCond().(clause.Expression))
-	}
-	a.db = a.db.Clauses(clause.Where{Exprs: exprs})
-	return &a
-}
-
-func (a eventBelongsToDirectory) WithContext(ctx context.Context) *eventBelongsToDirectory {
-	a.db = a.db.WithContext(ctx)
-	return &a
-}
-
-func (a eventBelongsToDirectory) Session(session *gorm.Session) *eventBelongsToDirectory {
-	a.db = a.db.Session(session)
-	return &a
-}
-
-func (a eventBelongsToDirectory) Model(m *models.Event) *eventBelongsToDirectoryTx {
-	return &eventBelongsToDirectoryTx{a.db.Model(m).Association(a.Name())}
-}
-
-type eventBelongsToDirectoryTx struct{ tx *gorm.Association }
-
-func (a eventBelongsToDirectoryTx) Find() (result *models.Directory, err error) {
-	return result, a.tx.Find(&result)
-}
-
-func (a eventBelongsToDirectoryTx) Append(values ...*models.Directory) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Append(targetValues...)
-}
-
-func (a eventBelongsToDirectoryTx) Replace(values ...*models.Directory) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Replace(targetValues...)
-}
-
-func (a eventBelongsToDirectoryTx) Delete(values ...*models.Directory) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Delete(targetValues...)
-}
-
-func (a eventBelongsToDirectoryTx) Clear() error {
-	return a.tx.Clear()
-}
-
-func (a eventBelongsToDirectoryTx) Count() int64 {
-	return a.tx.Count()
 }
 
 type eventDo struct{ gen.DO }

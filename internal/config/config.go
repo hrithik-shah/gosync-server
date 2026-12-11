@@ -1,19 +1,26 @@
+// Package config loads the server's configuration from the environment
+// (and an optional .env file, which never overrides real variables).
 package config
 
 import (
 	"errors"
-	"gosync/internal/utils/timeutil"
+	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
+
+	"gosync/internal/utils/timeutil"
 )
 
 type Config struct {
 	port        string
 	environment string
 	logLevel    string
+	logFormat   string
 
 	accessTokenTimeout  time.Duration
 	refreshTokenTimeout time.Duration
@@ -27,77 +34,94 @@ type Config struct {
 	postgresSslmode  string
 }
 
-func (c *Config) Port() string        { return c.port }
-func (c *Config) Environment() string { return c.environment }
-func (c *Config) LogLevel() string    { return c.logLevel }
+func (c Config) Port() string        { return c.port }
+func (c Config) Environment() string { return c.environment }
+func (c Config) LogLevel() string    { return c.logLevel }
+func (c Config) LogFormat() string   { return c.logFormat }
 
-func (c *Config) AccessTokenTimeout() time.Duration  { return c.accessTokenTimeout }
-func (c *Config) RefreshTokenTimeout() time.Duration { return c.refreshTokenTimeout }
-func (c *Config) JWTSecret() string                  { return c.jwtSecret }
+func (c Config) AccessTokenTimeout() time.Duration  { return c.accessTokenTimeout }
+func (c Config) RefreshTokenTimeout() time.Duration { return c.refreshTokenTimeout }
+func (c Config) JWTSecret() string                  { return c.jwtSecret }
 
-func (c *Config) PostgresHost() string     { return c.postgresHost }
-func (c *Config) PostgresPort() string     { return c.postgresPort }
-func (c *Config) PostgresUser() string     { return c.postgresUser }
-func (c *Config) PostgresPassword() string { return c.postgresPassword }
-func (c *Config) PostgresDb() string       { return c.postgresDb }
-func (c *Config) PostgresSslmode() string  { return c.postgresSslmode }
+func (c Config) PostgresHost() string     { return c.postgresHost }
+func (c Config) PostgresPort() string     { return c.postgresPort }
+func (c Config) PostgresUser() string     { return c.postgresUser }
+func (c Config) PostgresPassword() string { return c.postgresPassword }
+func (c Config) PostgresDb() string       { return c.postgresDb }
+func (c Config) PostgresSslmode() string  { return c.postgresSslmode }
+
+// DatabaseURL returns a postgres:// connection URL, with the user and
+// password escaped so special characters in them are safe.
+func (c Config) DatabaseURL() string {
+	u := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(c.postgresUser, c.postgresPassword),
+		Host:     c.postgresHost + ":" + c.postgresPort,
+		Path:     "/" + c.postgresDb,
+		RawQuery: url.Values{"sslmode": {c.postgresSslmode}}.Encode(),
+	}
+	return u.String()
+}
 
 var globalCfg Config
 
+// Load reads the configuration into the global Config returned by Get.
+// It doesn't validate it: the migrate and gen commands need only the
+// database settings. The server calls ValidateForServer.
 func Load() error {
-	globalCfg = Defaults
+	cfg := Defaults
 
-	godotenv.Load() // optional .env, ignore if missing
+	_ = godotenv.Load() // optional .env; real environment variables win
 
-	if v := os.Getenv("APP_PORT"); v != "" {
-		globalCfg.port = v
+	str := func(key string, dst *string) {
+		if v := os.Getenv(key); v != "" {
+			*dst = v
+		}
 	}
-	if v := os.Getenv("LOG_LEVEL"); v != "" {
-		globalCfg.logLevel = v
-	}
-
-	if v := os.Getenv("ACCESS_TOKEN_TIMEOUT"); v != "" {
+	dur := func(key string, dst *time.Duration) error {
+		v := os.Getenv(key)
+		if v == "" {
+			return nil
+		}
 		d, err := timeutil.ParseDuration(v)
 		if err != nil {
-			return err
+			return fmt.Errorf("%s: %w", key, err)
 		}
-		globalCfg.accessTokenTimeout = d
-	}
-	if v := os.Getenv("REFRESH_TOKEN_TIMEOUT"); v != "" {
-		d, err := timeutil.ParseDuration(v)
-		if err != nil {
-			return err
-		}
-		globalCfg.refreshTokenTimeout = d
-	}
-	if v := os.Getenv("JWT_SECRET"); v != "" {
-		globalCfg.jwtSecret = v
+		*dst = d
+		return nil
 	}
 
-	if v := os.Getenv("POSTGRES_HOST"); v != "" {
-		globalCfg.postgresHost = v
-	}
-	if v := os.Getenv("POSTGRES_PORT"); v != "" {
-		globalCfg.postgresPort = v
-	}
-	if v := os.Getenv("POSTGRES_USER"); v != "" {
-		globalCfg.postgresUser = v
-	}
-	if v := os.Getenv("POSTGRES_PASSWORD"); v != "" {
-		globalCfg.postgresPassword = v
-	}
-	if v := os.Getenv("POSTGRES_DB"); v != "" {
-		globalCfg.postgresDb = v
-	}
-	if v := os.Getenv("POSTGRES_SSLMODE"); v != "" {
-		globalCfg.postgresSslmode = v
-	}
+	str("APP_PORT", &cfg.port)
+	str("APP_ENV", &cfg.environment)
+	str("LOG_LEVEL", &cfg.logLevel)
+	str("LOG_FORMAT", &cfg.logFormat)
 
-	return validate(globalCfg)
+	if err := dur("ACCESS_TOKEN_TIMEOUT", &cfg.accessTokenTimeout); err != nil {
+		return err
+	}
+	if err := dur("REFRESH_TOKEN_TIMEOUT", &cfg.refreshTokenTimeout); err != nil {
+		return err
+	}
+	str("JWT_SECRET", &cfg.jwtSecret)
+
+	str("POSTGRES_HOST", &cfg.postgresHost)
+	str("POSTGRES_PORT", &cfg.postgresPort)
+	str("POSTGRES_USER", &cfg.postgresUser)
+	str("POSTGRES_PASSWORD", &cfg.postgresPassword)
+	str("POSTGRES_DB", &cfg.postgresDb)
+	str("POSTGRES_SSLMODE", &cfg.postgresSslmode)
+
+	globalCfg = cfg
+	return nil
 }
 
-// validate rejects configurations the server must not run with.
-func validate(c Config) error {
+func Get() Config {
+	return globalCfg
+}
+
+// ValidateForServer rejects configurations the API server must not run
+// with.
+func (c Config) ValidateForServer() error {
 	// An empty HMAC key makes access tokens forgeable by anyone.
 	if c.jwtSecret == "" {
 		return errors.New("JWT_SECRET must be set")
@@ -106,9 +130,23 @@ func validate(c Config) error {
 		slog.Warn("JWT_SECRET is shorter than recommended; use at least 32 random bytes",
 			"length", len(c.jwtSecret))
 	}
+	if c.accessTokenTimeout <= 0 || c.refreshTokenTimeout <= 0 {
+		return errors.New("ACCESS_TOKEN_TIMEOUT and REFRESH_TOKEN_TIMEOUT must be positive")
+	}
+	if _, err := ParseLogLevel(c.logLevel); err != nil {
+		return err
+	}
+	if f := strings.ToLower(c.logFormat); f != "text" && f != "json" {
+		return fmt.Errorf("LOG_FORMAT must be text or json, got %q", c.logFormat)
+	}
 	return nil
 }
 
-func Get() Config {
-	return globalCfg
+// ParseLogLevel parses LOG_LEVEL (debug, info, warn or error).
+func ParseLogLevel(s string) (slog.Level, error) {
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(s)); err != nil {
+		return 0, fmt.Errorf("LOG_LEVEL must be debug, info, warn or error, got %q", s)
+	}
+	return level, nil
 }

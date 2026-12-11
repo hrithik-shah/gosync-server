@@ -6,17 +6,16 @@ import (
 	"github.com/google/uuid"
 )
 
+// Directory is a mutable row; its history lives in the event log. The
+// library root has ParentID nil and an empty Name.
 type Directory struct {
-	ID uuid.UUID `gorm:"type:uuid;primaryKey"`
-
-	UserID uuid.UUID `gorm:"type:uuid;not null"`
-
-	CreatedAt time.Time `gorm:"autoCreateTime;not null"`
-	DeletedAt *time.Time
-
-	User User `gorm:"foreignKey:UserID;constraint:fk_directories_user,deferrable:initially deferred"`
-}
-
-func (Directory) ForeignKeys() []string {
-	return []string{"User"}
+	ID         uuid.UUID  `gorm:"type:uuid;primaryKey"` // client-generated
+	LibraryID  uuid.UUID  `gorm:"type:uuid"`
+	ParentID   *uuid.UUID `gorm:"type:uuid"`
+	Name       string
+	MerkleHash string
+	CreatedAt  time.Time
+	UpdatedSeq int64
+	DeletedAt  *time.Time
+	DeletedSeq *int64 // seq of the event that deleted it
 }

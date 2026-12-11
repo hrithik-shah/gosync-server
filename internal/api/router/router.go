@@ -1,18 +1,20 @@
+// Package router wires middleware, controllers and routes into the HTTP
+// handler. Routes follow api/openapi.yaml.
 package router
 
 import (
+	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
-	chimw "github.com/go-chi/chi/v5/middleware"
-
-	_ "gosync/docs" // generated docs package — blank import registers the spec
-
 	httpSwagger "github.com/swaggo/http-swagger"
+	"gorm.io/gorm"
 
-	"gosync/internal/api/access"
+	"gosync/api"
+	"gosync/internal/api/apperror"
 	"gosync/internal/api/controller"
 	"gosync/internal/api/middleware"
+	"gosync/internal/api/service"
 	"gosync/internal/config"
 )
 
@@ -39,14 +41,14 @@ func (ar *AppRouter) Patch(pattern string, h middleware.HandlerFunc) {
 	ar.Router.Patch(pattern, middleware.ErrorHandler(h))
 }
 
-// Route overrides chi.Router.Route to automatically pass down an AppRouter instance
+// Route overrides chi.Router.Route to pass down an AppRouter.
 func (ar *AppRouter) Route(pattern string, fn func(sub *AppRouter)) {
 	ar.Router.Route(pattern, func(sub chi.Router) {
 		fn(&AppRouter{sub})
 	})
 }
 
-// Group overrides chi.Router.Group to pass down an AppRouter instance.
+// Group overrides chi.Router.Group to pass down an AppRouter.
 func (ar *AppRouter) Group(fn func(sub *AppRouter)) {
 	ar.Router.Group(func(sub chi.Router) {
 		fn(&AppRouter{sub})
@@ -59,35 +61,61 @@ func (ar *AppRouter) With(mws ...Middleware) *AppRouter {
 	return &AppRouter{ar.Router.With(mws...)}
 }
 
-func New() http.Handler {
-	cfg := config.Get()
+// Deps is everything the router needs. main builds it from the config;
+// tests build it against a test database.
+type Deps struct {
+	DB        *gorm.DB // used by /ready
+	Auth      *service.AuthService
+	Devices   *service.DeviceService
+	Libraries *service.LibraryService
 
-	baseRouter := chi.NewRouter()
-	baseRouter.Use(middleware.RequestIDMiddleware) // first, so every log line and error body has the ID
-	baseRouter.Use(chimw.Logger)
-	baseRouter.Use(middleware.Recoverer) // after Logger, so a recovered panic is logged as a 500
-	baseRouter.NotFound(middleware.NotFound)
-	baseRouter.MethodNotAllowed(middleware.MethodNotAllowed)
+	JWTSecret string
+	Logger    *slog.Logger
 
-	r := &AppRouter{baseRouter}
+	// Per-IP limit on login, register and refresh. Zero values mean the
+	// defaults from package config.
+	AuthRateLimitBurst     int
+	AuthRateLimitPerMinute int
+}
 
-	r.Router.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("ok"))
+func New(d Deps) http.Handler {
+	if d.Logger == nil {
+		d.Logger = slog.Default()
+	}
+	if d.AuthRateLimitBurst == 0 {
+		d.AuthRateLimitBurst = config.AuthRateLimitBurst
+	}
+	if d.AuthRateLimitPerMinute == 0 {
+		d.AuthRateLimitPerMinute = config.AuthRateLimitPerMinute
+	}
+
+	base := chi.NewRouter()
+	base.Use(middleware.RequestIDMiddleware) // first, so every log line and error body has the ID
+	base.Use(middleware.RequestLogger(d.Logger))
+	base.Use(middleware.Recoverer) // after the logger, so a recovered panic is logged as a 500
+	base.NotFound(middleware.NotFound)
+	base.MethodNotAllowed(middleware.MethodNotAllowed)
+
+	r := &AppRouter{base}
+
+	// Operational endpoints, outside the versioned API.
+	r.Router.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
 	})
+	r.Get("/ready", readyHandler(d.DB))
+	r.Router.Get("/openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml")
+		_, _ = w.Write(api.OpenAPI)
+	})
+	r.Router.Get("/swagger/*", httpSwagger.Handler(httpSwagger.URL("/openapi.yaml")))
 
-	r.Router.Get("/swagger/*", httpSwagger.WrapHandler)
+	requireAuth := middleware.RequireAuth(middleware.JWTVerifier(d.JWTSecret))
+	authRateLimit := middleware.RateLimitByIP(d.AuthRateLimitBurst, d.AuthRateLimitPerMinute)
 
-	requireAuth := middleware.RequireAuth(middleware.JWTVerifier(cfg.JWTSecret()))
-	requireDevice := middleware.RequireDevice(access.DeviceStore{})
-	authRateLimit := middleware.RateLimitByIP(config.AuthRateLimitBurst, config.AuthRateLimitPerMinute)
-
-	// userCtrl := controller.NewUserController() TODO
-	authCtrl := controller.NewAuthController()
-	fileCtrl := controller.NewFileController()
-	dirCtrl := controller.NewDirectoryController()
-	syncCtrl := controller.NewSyncController()
-	deviceCtrl := controller.NewDeviceController()
+	authCtrl := controller.NewAuthController(d.Auth)
+	deviceCtrl := controller.NewDeviceController(d.Devices)
+	libraryCtrl := controller.NewLibraryController(d.Libraries)
+	metaCtrl := controller.NewMetaController()
 
 	r.Route("/api/v1", func(api *AppRouter) {
 		api.Use(middleware.LimitBody(config.MaxRequestBodyBytes))
@@ -95,26 +123,36 @@ func New() http.Handler {
 		api.Route("/auth", func(sub *AppRouter) {
 			AuthRoutes(sub, authCtrl, requireAuth, authRateLimit)
 		})
+		api.Get("/meta/protocol", metaCtrl.Protocol)
 
 		api.Group(func(sub *AppRouter) {
 			sub.Use(requireAuth)
 
-			// wrappedSub.Route("/users", func(s *AppRouter) { UserRoutes(s, userCtrl) }) TODO
-			sub.Route("/files", func(s *AppRouter) { FileRoutes(s, fileCtrl, requireDevice) })
-			sub.Route("/directories", func(s *AppRouter) { DirectoryRoutes(s, dirCtrl, requireDevice) })
-			sub.Route("/sync", func(s *AppRouter) { SyncRoutes(s, syncCtrl) })
 			sub.Route("/devices", func(s *AppRouter) { DeviceRoutes(s, deviceCtrl) })
-
-			// Library-scoped routes from api/openapi.yaml mount here once the
-			// libraries table exists (Phase 0):
-			//
-			//   sub.Route("/libraries/{library_id}", func(lib *AppRouter) {
-			//       lib.Use(middleware.RequireLibraryAccess(access.LibraryStore{}))
-			//       mutate := lib.With(middleware.RequireLibraryRole(middleware.RoleWriter), requireDevice)
-			//       ...
-			//   })
+			sub.Route("/libraries", func(s *AppRouter) {
+				LibraryRoutes(s, libraryCtrl, middleware.RequireLibraryAccess(d.Libraries))
+			})
+			// Phase 1 mounts the library-scoped file, directory and sync
+			// routes under /libraries/{library_id}; their mutations use
+			// RequireLibraryRole(RoleWriter) and RequireDevice(d.Devices).
 		})
 	})
 
 	return r
+}
+
+// readyHandler reports whether the server can reach the database, for
+// container orchestration.
+func readyHandler(db *gorm.DB) middleware.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		sqlDB, err := db.DB()
+		if err == nil {
+			err = sqlDB.PingContext(r.Context())
+		}
+		if err != nil {
+			return apperror.Unavailable("database unavailable", err)
+		}
+		_, err = w.Write([]byte("ok"))
+		return err
+	}
 }

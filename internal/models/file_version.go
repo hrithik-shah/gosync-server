@@ -6,42 +6,22 @@ import (
 	"github.com/google/uuid"
 )
 
+// FileVersion is immutable content metadata. Versions and their parent
+// links form a DAG per file.
 type FileVersion struct {
-	ID uuid.UUID `gorm:"type:uuid;primaryKey"`
-
-	FileID uuid.UUID `gorm:"type:uuid;not null;index"`
-
-	DirectoryVersionID uuid.UUID `gorm:"type:uuid;not null;index"`
-
-	Name string `gorm:"not null"`
-
-	// Path/key in filesystem or MinIO
-	StorageKey string `gorm:"not null"`
-	SizeBytes  int64  `gorm:"not null"`
-
-	ContentHash string `gorm:"not null"`
-
-	CreatedAt time.Time `gorm:"autoCreateTime;not null"`
-
-	File             File             `gorm:"foreignKey:FileID;constraint:fk_file_versions_file,deferrable:initially deferred"`
-	DirectoryVersion DirectoryVersion `gorm:"foreignKey:DirectoryVersionID;constraint:fk_file_versions_directory_version,deferrable:initially deferred"`
-
-	ParentRelations []FileVersionParent `gorm:"foreignKey:VersionID"`
-	ChildRelations  []FileVersionParent `gorm:"foreignKey:ParentID"`
+	ID          uuid.UUID `gorm:"type:uuid;primaryKey"` // client-generated
+	FileID      uuid.UUID `gorm:"type:uuid"`
+	Size        int64
+	ContentHash string
+	Mtime       time.Time
+	DeviceID    *uuid.UUID `gorm:"type:uuid"`
+	CreatedAt   time.Time
+	Seq         int64 // seq of the event that created it
 }
 
+// FileVersionParent links a version to one of the versions it was
+// derived from.
 type FileVersionParent struct {
 	VersionID uuid.UUID `gorm:"type:uuid;primaryKey"`
 	ParentID  uuid.UUID `gorm:"type:uuid;primaryKey"`
-
-	Version FileVersion `gorm:"foreignKey:VersionID;constraint:fk_file_version_parents_version,deferrable:initially deferred"`
-	Parent  FileVersion `gorm:"foreignKey:ParentID;constraint:fk_file_version_parents_parent,deferrable:initially deferred"`
-}
-
-func (FileVersion) ForeignKeys() []string {
-	return []string{"File", "DirectoryVersion"}
-}
-
-func (FileVersionParent) ForeignKeys() []string {
-	return []string{"Version", "Parent"}
 }

@@ -1,24 +1,35 @@
+# syntax=docker/dockerfile:1
+
 # --- build stage ---
 FROM golang:1.26.5-trixie AS builder
 
-WORKDIR /app
+WORKDIR /src
 
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY . .
-RUN go install github.com/swaggo/swag/cmd/swag@latest
-RUN swag init -g cmd/server/main.go
-RUN CGO_ENABLED=0 GOOS=linux go build -o /gosync ./cmd/server
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/gosync ./cmd/server && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/gosync-migrate ./cmd/migrate
 
-# --- final stage ---
-FROM alpine:3.20
+# --- runtime stage ---
+FROM alpine:3.22
 
-WORKDIR /app
+RUN addgroup -S gosync && adduser -S -G gosync -H -s /sbin/nologin gosync
 
-COPY --from=builder /gosync .
+COPY --from=builder /out/gosync /out/gosync-migrate /usr/local/bin/
 
+USER gosync
+
+ENV APP_PORT=8080
 EXPOSE 8080
 
-ENTRYPOINT ["./gosync"]
-CMD ["start"]
+# /health is liveness only; /ready also checks the database.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD wget -qO- "http://127.0.0.1:${APP_PORT}/health" > /dev/null || exit 1
+
+# The image runs the server by default. Migrations:
+#   docker run ... --entrypoint gosync-migrate <image> up
+ENTRYPOINT ["gosync"]

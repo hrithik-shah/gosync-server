@@ -40,6 +40,7 @@ const (
 	CodePayloadTooLarge  Code = "payload_too_large"
 	CodeRateLimited      Code = "rate_limited"
 	CodeInternal         Code = "internal_error"
+	CodeUnavailable      Code = "unavailable"
 )
 
 // Reasons sent in details.reason on 401 responses, so a client can tell
@@ -48,6 +49,9 @@ const (
 	ReasonMissingToken = "missing_token"
 	ReasonInvalidToken = "invalid_token"
 	ReasonTokenExpired = "token_expired"
+
+	// ReasonInvalidCredentials is sent by login for a wrong email or password.
+	ReasonInvalidCredentials = "invalid_credentials"
 )
 
 // AppError is an error that knows how it should be rendered to the client.
@@ -116,6 +120,11 @@ func Conflict(msg string) *AppError {
 
 func Internal(msg string, err error) *AppError {
 	return &AppError{Status: http.StatusInternalServerError, Code: CodeInternal, Message: msg, Err: err}
+}
+
+// Unavailable is a 503: a dependency such as the database is down.
+func Unavailable(msg string, err error) *AppError {
+	return &AppError{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: msg, Err: err}
 }
 
 // ── 400 ──────────────────────────────────────────────────────────────

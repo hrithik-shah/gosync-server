@@ -33,164 +33,6 @@ func newRefreshToken(db *gorm.DB, opts ...gen.DOOption) refreshToken {
 	_refreshToken.ExpiresAt = field.NewTime(tableName, "expires_at")
 	_refreshToken.RevokedAt = field.NewTime(tableName, "revoked_at")
 	_refreshToken.CreatedAt = field.NewTime(tableName, "created_at")
-	_refreshToken.User = refreshTokenBelongsToUser{
-		db: db.Session(&gorm.Session{}),
-
-		RelationField: field.NewRelation("User", "models.User"),
-		RootDirectory: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			Parent struct {
-				field.RelationField
-			}
-			Children struct {
-				field.RelationField
-			}
-			Files struct {
-				field.RelationField
-				File struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}
-		}{
-			RelationField: field.NewRelation("User.RootDirectory", "models.Directory"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.User", "models.User"),
-			},
-			Parent: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Parent", "models.Directory"),
-			},
-			Children: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Children", "models.Directory"),
-			},
-			Files: struct {
-				field.RelationField
-				File struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}{
-				RelationField: field.NewRelation("User.RootDirectory.Files", "models.FileVersion"),
-				File: struct {
-					field.RelationField
-					User struct {
-						field.RelationField
-					}
-					CurrentVersion struct {
-						field.RelationField
-					}
-					Versions struct {
-						field.RelationField
-					}
-				}{
-					RelationField: field.NewRelation("User.RootDirectory.Files.File", "models.File"),
-					User: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.User", "models.User"),
-					},
-					CurrentVersion: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.CurrentVersion", "models.FileVersion"),
-					},
-					Versions: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("User.RootDirectory.Files.File.Versions", "models.FileVersion"),
-					},
-				},
-				Directory: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("User.RootDirectory.Files.Directory", "models.Directory"),
-				},
-			},
-		},
-		Devices: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-		}{
-			RelationField: field.NewRelation("User.Devices", "models.Device"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Devices.User", "models.User"),
-			},
-		},
-		Directories: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("User.Directories", "models.Directory"),
-		},
-		Files: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("User.Files", "models.File"),
-		},
-		Events: struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			File struct {
-				field.RelationField
-			}
-			Directory struct {
-				field.RelationField
-			}
-		}{
-			RelationField: field.NewRelation("User.Events", "models.Event"),
-			User: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.User", "models.User"),
-			},
-			File: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.File", "models.File"),
-			},
-			Directory: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("User.Events.Directory", "models.Directory"),
-			},
-		},
-	}
 
 	_refreshToken.fillFieldMap()
 
@@ -207,7 +49,6 @@ type refreshToken struct {
 	ExpiresAt field.Time
 	RevokedAt field.Time
 	CreatedAt field.Time
-	User      refreshTokenBelongsToUser
 
 	fieldMap map[string]field.Expr
 }
@@ -258,14 +99,13 @@ func (r *refreshToken) GetFieldByName(fieldName string) (field.OrderExpr, bool) 
 }
 
 func (r *refreshToken) fillFieldMap() {
-	r.fieldMap = make(map[string]field.Expr, 7)
+	r.fieldMap = make(map[string]field.Expr, 6)
 	r.fieldMap["id"] = r.ID
 	r.fieldMap["user_id"] = r.UserID
 	r.fieldMap["token_hash"] = r.TokenHash
 	r.fieldMap["expires_at"] = r.ExpiresAt
 	r.fieldMap["revoked_at"] = r.RevokedAt
 	r.fieldMap["created_at"] = r.CreatedAt
-
 }
 
 func (r refreshToken) clone(db *gorm.DB) refreshToken {
@@ -276,132 +116,6 @@ func (r refreshToken) clone(db *gorm.DB) refreshToken {
 func (r refreshToken) replaceDB(db *gorm.DB) refreshToken {
 	r.refreshTokenDo.ReplaceDB(db)
 	return r
-}
-
-type refreshTokenBelongsToUser struct {
-	db *gorm.DB
-
-	field.RelationField
-
-	RootDirectory struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-		Parent struct {
-			field.RelationField
-		}
-		Children struct {
-			field.RelationField
-		}
-		Files struct {
-			field.RelationField
-			File struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-				CurrentVersion struct {
-					field.RelationField
-				}
-				Versions struct {
-					field.RelationField
-				}
-			}
-			Directory struct {
-				field.RelationField
-			}
-		}
-	}
-	Devices struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-	}
-	Directories struct {
-		field.RelationField
-	}
-	Files struct {
-		field.RelationField
-	}
-	Events struct {
-		field.RelationField
-		User struct {
-			field.RelationField
-		}
-		File struct {
-			field.RelationField
-		}
-		Directory struct {
-			field.RelationField
-		}
-	}
-}
-
-func (a refreshTokenBelongsToUser) Where(conds ...field.Expr) *refreshTokenBelongsToUser {
-	if len(conds) == 0 {
-		return &a
-	}
-
-	exprs := make([]clause.Expression, 0, len(conds))
-	for _, cond := range conds {
-		exprs = append(exprs, cond.BeCond().(clause.Expression))
-	}
-	a.db = a.db.Clauses(clause.Where{Exprs: exprs})
-	return &a
-}
-
-func (a refreshTokenBelongsToUser) WithContext(ctx context.Context) *refreshTokenBelongsToUser {
-	a.db = a.db.WithContext(ctx)
-	return &a
-}
-
-func (a refreshTokenBelongsToUser) Session(session *gorm.Session) *refreshTokenBelongsToUser {
-	a.db = a.db.Session(session)
-	return &a
-}
-
-func (a refreshTokenBelongsToUser) Model(m *models.RefreshToken) *refreshTokenBelongsToUserTx {
-	return &refreshTokenBelongsToUserTx{a.db.Model(m).Association(a.Name())}
-}
-
-type refreshTokenBelongsToUserTx struct{ tx *gorm.Association }
-
-func (a refreshTokenBelongsToUserTx) Find() (result *models.User, err error) {
-	return result, a.tx.Find(&result)
-}
-
-func (a refreshTokenBelongsToUserTx) Append(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Append(targetValues...)
-}
-
-func (a refreshTokenBelongsToUserTx) Replace(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Replace(targetValues...)
-}
-
-func (a refreshTokenBelongsToUserTx) Delete(values ...*models.User) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Delete(targetValues...)
-}
-
-func (a refreshTokenBelongsToUserTx) Clear() error {
-	return a.tx.Clear()
-}
-
-func (a refreshTokenBelongsToUserTx) Count() int64 {
-	return a.tx.Count()
 }
 
 type refreshTokenDo struct{ gen.DO }

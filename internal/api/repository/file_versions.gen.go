@@ -29,195 +29,12 @@ func newFileVersion(db *gorm.DB, opts ...gen.DOOption) fileVersion {
 	_fileVersion.ALL = field.NewAsterisk(tableName)
 	_fileVersion.ID = field.NewField(tableName, "id")
 	_fileVersion.FileID = field.NewField(tableName, "file_id")
-	_fileVersion.DirectoryID = field.NewField(tableName, "directory_id")
-	_fileVersion.Name = field.NewString(tableName, "name")
-	_fileVersion.VersionNumber = field.NewUint64(tableName, "version_number")
-	_fileVersion.StorageKey = field.NewString(tableName, "storage_key")
-	_fileVersion.SizeBytes = field.NewInt64(tableName, "size_bytes")
+	_fileVersion.Size = field.NewInt64(tableName, "size")
 	_fileVersion.ContentHash = field.NewString(tableName, "content_hash")
+	_fileVersion.Mtime = field.NewTime(tableName, "mtime")
+	_fileVersion.DeviceID = field.NewField(tableName, "device_id")
 	_fileVersion.CreatedAt = field.NewTime(tableName, "created_at")
-	_fileVersion.File = fileVersionBelongsToFile{
-		db: db.Session(&gorm.Session{}),
-
-		RelationField: field.NewRelation("File", "models.File"),
-		User: struct {
-			field.RelationField
-			RootDirectory struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-				Parent struct {
-					field.RelationField
-				}
-				Children struct {
-					field.RelationField
-				}
-				Files struct {
-					field.RelationField
-					File struct {
-						field.RelationField
-					}
-					Directory struct {
-						field.RelationField
-					}
-				}
-			}
-			Devices struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-			}
-			Directories struct {
-				field.RelationField
-			}
-			Files struct {
-				field.RelationField
-			}
-			Events struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-				File struct {
-					field.RelationField
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}
-		}{
-			RelationField: field.NewRelation("File.User", "models.User"),
-			RootDirectory: struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-				Parent struct {
-					field.RelationField
-				}
-				Children struct {
-					field.RelationField
-				}
-				Files struct {
-					field.RelationField
-					File struct {
-						field.RelationField
-					}
-					Directory struct {
-						field.RelationField
-					}
-				}
-			}{
-				RelationField: field.NewRelation("File.User.RootDirectory", "models.Directory"),
-				User: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("File.User.RootDirectory.User", "models.User"),
-				},
-				Parent: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("File.User.RootDirectory.Parent", "models.Directory"),
-				},
-				Children: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("File.User.RootDirectory.Children", "models.Directory"),
-				},
-				Files: struct {
-					field.RelationField
-					File struct {
-						field.RelationField
-					}
-					Directory struct {
-						field.RelationField
-					}
-				}{
-					RelationField: field.NewRelation("File.User.RootDirectory.Files", "models.FileVersion"),
-					File: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("File.User.RootDirectory.Files.File", "models.File"),
-					},
-					Directory: struct {
-						field.RelationField
-					}{
-						RelationField: field.NewRelation("File.User.RootDirectory.Files.Directory", "models.Directory"),
-					},
-				},
-			},
-			Devices: struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-			}{
-				RelationField: field.NewRelation("File.User.Devices", "models.Device"),
-				User: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("File.User.Devices.User", "models.User"),
-				},
-			},
-			Directories: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("File.User.Directories", "models.Directory"),
-			},
-			Files: struct {
-				field.RelationField
-			}{
-				RelationField: field.NewRelation("File.User.Files", "models.File"),
-			},
-			Events: struct {
-				field.RelationField
-				User struct {
-					field.RelationField
-				}
-				File struct {
-					field.RelationField
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}{
-				RelationField: field.NewRelation("File.User.Events", "models.Event"),
-				User: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("File.User.Events.User", "models.User"),
-				},
-				File: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("File.User.Events.File", "models.File"),
-				},
-				Directory: struct {
-					field.RelationField
-				}{
-					RelationField: field.NewRelation("File.User.Events.Directory", "models.Directory"),
-				},
-			},
-		},
-		CurrentVersion: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("File.CurrentVersion", "models.FileVersion"),
-		},
-		Versions: struct {
-			field.RelationField
-		}{
-			RelationField: field.NewRelation("File.Versions", "models.FileVersion"),
-		},
-	}
-
-	_fileVersion.Directory = fileVersionBelongsToDirectory{
-		db: db.Session(&gorm.Session{}),
-
-		RelationField: field.NewRelation("Directory", "models.Directory"),
-	}
+	_fileVersion.Seq = field.NewInt64(tableName, "seq")
 
 	_fileVersion.fillFieldMap()
 
@@ -227,19 +44,15 @@ func newFileVersion(db *gorm.DB, opts ...gen.DOOption) fileVersion {
 type fileVersion struct {
 	fileVersionDo fileVersionDo
 
-	ALL           field.Asterisk
-	ID            field.Field
-	FileID        field.Field
-	DirectoryID   field.Field
-	Name          field.String
-	VersionNumber field.Uint64
-	StorageKey    field.String
-	SizeBytes     field.Int64
-	ContentHash   field.String
-	CreatedAt     field.Time
-	File          fileVersionBelongsToFile
-
-	Directory fileVersionBelongsToDirectory
+	ALL         field.Asterisk
+	ID          field.Field
+	FileID      field.Field
+	Size        field.Int64
+	ContentHash field.String
+	Mtime       field.Time
+	DeviceID    field.Field
+	CreatedAt   field.Time
+	Seq         field.Int64
 
 	fieldMap map[string]field.Expr
 }
@@ -258,13 +71,12 @@ func (f *fileVersion) updateTableName(table string) *fileVersion {
 	f.ALL = field.NewAsterisk(table)
 	f.ID = field.NewField(table, "id")
 	f.FileID = field.NewField(table, "file_id")
-	f.DirectoryID = field.NewField(table, "directory_id")
-	f.Name = field.NewString(table, "name")
-	f.VersionNumber = field.NewUint64(table, "version_number")
-	f.StorageKey = field.NewString(table, "storage_key")
-	f.SizeBytes = field.NewInt64(table, "size_bytes")
+	f.Size = field.NewInt64(table, "size")
 	f.ContentHash = field.NewString(table, "content_hash")
+	f.Mtime = field.NewTime(table, "mtime")
+	f.DeviceID = field.NewField(table, "device_id")
 	f.CreatedAt = field.NewTime(table, "created_at")
+	f.Seq = field.NewInt64(table, "seq")
 
 	f.fillFieldMap()
 
@@ -291,17 +103,15 @@ func (f *fileVersion) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (f *fileVersion) fillFieldMap() {
-	f.fieldMap = make(map[string]field.Expr, 11)
+	f.fieldMap = make(map[string]field.Expr, 8)
 	f.fieldMap["id"] = f.ID
 	f.fieldMap["file_id"] = f.FileID
-	f.fieldMap["directory_id"] = f.DirectoryID
-	f.fieldMap["name"] = f.Name
-	f.fieldMap["version_number"] = f.VersionNumber
-	f.fieldMap["storage_key"] = f.StorageKey
-	f.fieldMap["size_bytes"] = f.SizeBytes
+	f.fieldMap["size"] = f.Size
 	f.fieldMap["content_hash"] = f.ContentHash
+	f.fieldMap["mtime"] = f.Mtime
+	f.fieldMap["device_id"] = f.DeviceID
 	f.fieldMap["created_at"] = f.CreatedAt
-
+	f.fieldMap["seq"] = f.Seq
 }
 
 func (f fileVersion) clone(db *gorm.DB) fileVersion {
@@ -312,203 +122,6 @@ func (f fileVersion) clone(db *gorm.DB) fileVersion {
 func (f fileVersion) replaceDB(db *gorm.DB) fileVersion {
 	f.fileVersionDo.ReplaceDB(db)
 	return f
-}
-
-type fileVersionBelongsToFile struct {
-	db *gorm.DB
-
-	field.RelationField
-
-	User struct {
-		field.RelationField
-		RootDirectory struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			Parent struct {
-				field.RelationField
-			}
-			Children struct {
-				field.RelationField
-			}
-			Files struct {
-				field.RelationField
-				File struct {
-					field.RelationField
-				}
-				Directory struct {
-					field.RelationField
-				}
-			}
-		}
-		Devices struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-		}
-		Directories struct {
-			field.RelationField
-		}
-		Files struct {
-			field.RelationField
-		}
-		Events struct {
-			field.RelationField
-			User struct {
-				field.RelationField
-			}
-			File struct {
-				field.RelationField
-			}
-			Directory struct {
-				field.RelationField
-			}
-		}
-	}
-	CurrentVersion struct {
-		field.RelationField
-	}
-	Versions struct {
-		field.RelationField
-	}
-}
-
-func (a fileVersionBelongsToFile) Where(conds ...field.Expr) *fileVersionBelongsToFile {
-	if len(conds) == 0 {
-		return &a
-	}
-
-	exprs := make([]clause.Expression, 0, len(conds))
-	for _, cond := range conds {
-		exprs = append(exprs, cond.BeCond().(clause.Expression))
-	}
-	a.db = a.db.Clauses(clause.Where{Exprs: exprs})
-	return &a
-}
-
-func (a fileVersionBelongsToFile) WithContext(ctx context.Context) *fileVersionBelongsToFile {
-	a.db = a.db.WithContext(ctx)
-	return &a
-}
-
-func (a fileVersionBelongsToFile) Session(session *gorm.Session) *fileVersionBelongsToFile {
-	a.db = a.db.Session(session)
-	return &a
-}
-
-func (a fileVersionBelongsToFile) Model(m *models.FileVersion) *fileVersionBelongsToFileTx {
-	return &fileVersionBelongsToFileTx{a.db.Model(m).Association(a.Name())}
-}
-
-type fileVersionBelongsToFileTx struct{ tx *gorm.Association }
-
-func (a fileVersionBelongsToFileTx) Find() (result *models.File, err error) {
-	return result, a.tx.Find(&result)
-}
-
-func (a fileVersionBelongsToFileTx) Append(values ...*models.File) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Append(targetValues...)
-}
-
-func (a fileVersionBelongsToFileTx) Replace(values ...*models.File) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Replace(targetValues...)
-}
-
-func (a fileVersionBelongsToFileTx) Delete(values ...*models.File) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Delete(targetValues...)
-}
-
-func (a fileVersionBelongsToFileTx) Clear() error {
-	return a.tx.Clear()
-}
-
-func (a fileVersionBelongsToFileTx) Count() int64 {
-	return a.tx.Count()
-}
-
-type fileVersionBelongsToDirectory struct {
-	db *gorm.DB
-
-	field.RelationField
-}
-
-func (a fileVersionBelongsToDirectory) Where(conds ...field.Expr) *fileVersionBelongsToDirectory {
-	if len(conds) == 0 {
-		return &a
-	}
-
-	exprs := make([]clause.Expression, 0, len(conds))
-	for _, cond := range conds {
-		exprs = append(exprs, cond.BeCond().(clause.Expression))
-	}
-	a.db = a.db.Clauses(clause.Where{Exprs: exprs})
-	return &a
-}
-
-func (a fileVersionBelongsToDirectory) WithContext(ctx context.Context) *fileVersionBelongsToDirectory {
-	a.db = a.db.WithContext(ctx)
-	return &a
-}
-
-func (a fileVersionBelongsToDirectory) Session(session *gorm.Session) *fileVersionBelongsToDirectory {
-	a.db = a.db.Session(session)
-	return &a
-}
-
-func (a fileVersionBelongsToDirectory) Model(m *models.FileVersion) *fileVersionBelongsToDirectoryTx {
-	return &fileVersionBelongsToDirectoryTx{a.db.Model(m).Association(a.Name())}
-}
-
-type fileVersionBelongsToDirectoryTx struct{ tx *gorm.Association }
-
-func (a fileVersionBelongsToDirectoryTx) Find() (result *models.Directory, err error) {
-	return result, a.tx.Find(&result)
-}
-
-func (a fileVersionBelongsToDirectoryTx) Append(values ...*models.Directory) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Append(targetValues...)
-}
-
-func (a fileVersionBelongsToDirectoryTx) Replace(values ...*models.Directory) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Replace(targetValues...)
-}
-
-func (a fileVersionBelongsToDirectoryTx) Delete(values ...*models.Directory) (err error) {
-	targetValues := make([]interface{}, len(values))
-	for i, v := range values {
-		targetValues[i] = v
-	}
-	return a.tx.Delete(targetValues...)
-}
-
-func (a fileVersionBelongsToDirectoryTx) Clear() error {
-	return a.tx.Clear()
-}
-
-func (a fileVersionBelongsToDirectoryTx) Count() int64 {
-	return a.tx.Count()
 }
 
 type fileVersionDo struct{ gen.DO }

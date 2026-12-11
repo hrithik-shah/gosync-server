@@ -16,12 +16,7 @@ Clients (Phase 5) are built against the protocol that Phases 1–4 define.
 
 ## Where the code is today
 
-- Models were split into identity and version (`File`/`FileVersion`, `Directory`/`DirectoryVersion`), each with a `*VersionParent` join table for DAG history. FK constraints are created after AutoMigrate so the `users` ↔ `directories` cycle works, and they are deferrable.
-- Services, DTOs and payloads still use the old shape (`File.Name`, `CurrentVersionID`, `VersionNumber`, `Directory.ParentID`), so **`go build ./...` fails**.
-- `addConstraints` creates a unique index on `files(directory_id, name)`, but those columns no longer exist, so the migration will fail too.
-- `merkle_service.go`, `event_service.go`, `SyncService` and `storage/garage.go` are stubs.
-- `FileInfo.Hash` validates `len=256`, but a SHA-256 hex digest is 64 characters long.
-- The upload hashes the file **name** into `ContentHash`. The content hash should cover only the bytes. The name belongs in the parent directory's Merkle entry (see 1.4).
+Phase 0 is complete (see its "Outcome" below). The server builds, migrates a clean database, and serves auth, devices, libraries and `/meta/protocol` exactly as `api/openapi.yaml` describes; integration tests check every response against the contract. Directories, files, versions, events and sync are Phase 1. The old file/directory/sync controllers and services were removed rather than ported, because Phase 1 rewrites them to the contract. `internal/storage/garage.go` is still a stub for Phase 2.
 
 ---
 
@@ -50,10 +45,23 @@ Everything else builds on these schema decisions, so make them before writing Ph
 - Make `go build ./...` and `go vet ./...` pass with the new model. Regenerate the gorm/gen repository.
 - Switch to versioned SQL migrations (`goose` or `atlas`). The AutoMigrate + manual FK + `DO $$` approach is already fighting the tool, and later phases add partial indexes, enums, triggers and backfills.
 - Test harness: `testcontainers-go` Postgres, with one fresh database per test package. Use table tests for services and `httptest` for controllers.
-- CI (GitHub Actions): vet, test with Postgres, build, and a `swag` drift check.
+- CI (GitHub Actions): vet, test with Postgres, build, and a generated-code drift check.
 - Structured logging (`log/slog`) with a request ID; config validation at startup.
 
 **Done when:** a clean database migrates, the server boots, register/login/device CRUD pass integration tests, and CI is green.
+
+### Outcome (done)
+
+Every schema decision in 0.1 is in `internal/database/migrations/00001_init.sql`. Where the build differs from the plan above:
+
+- **Migrations:** goose, with the SQL embedded in the binaries. `cmd/migrate` runs them; Docker runs it as a one-shot `migrate` service that the server waits for.
+- **Root directory:** found by `parent_id IS NULL` (one per library, enforced by a partial unique index) rather than a `libraries.root_directory_id` column, which would have made library and root insert each other.
+- **Test harness:** no testcontainers. Database tests use the server in `GOSYNC_TEST_DATABASE_URL` and create one database **per test**, so tests run in parallel; without it they skip, and `GOSYNC_REQUIRE_TEST_DB=1` (set in CI and `make test-integration`) turns the skip into a failure.
+- **Contract checks instead of swag:** swag annotations and the generated `docs/` are gone. The server embeds `api/openapi.yaml`, serves it at `/openapi.yaml` with Swagger UI at `/swagger/`, and the integration tests validate every request and response against it with kin-openapi, undeclared status codes included. Generating server types with oapi-codegen is still an option for Phase 1.
+- **CI:** gofmt, `go mod tidy -diff`, vet, build, tests with Postgres and the race detector, a check that `cmd/gen` output matches the committed repository code, and a job that starts the Docker stack and runs `scripts/smoke.sh`.
+- **Logging:** slog throughout (`LOG_LEVEL`, `LOG_FORMAT=text|json`), one line per request with its request ID. Database logs go through slog without parameter values, so hashes, tokens and emails stay out of logs.
+- **Operational endpoints** outside `/api/v1`: `/health` (liveness, used by the Docker healthcheck) and `/ready` (pings the database, `503` when it can't).
+- **Auth details settled during the build:** refresh tokens rotate on every use and a reused one revokes all of the user's sessions; login and register and refresh are rate limited per IP; login spends the same bcrypt time on unknown emails; passwords over 72 bytes are rejected rather than truncated.
 
 ---
 

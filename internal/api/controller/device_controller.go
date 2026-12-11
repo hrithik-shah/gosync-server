@@ -1,9 +1,11 @@
 package controller
 
 import (
-	"encoding/json"
 	"net/http"
 
+	"github.com/google/uuid"
+
+	"gosync/internal/api/dto"
 	"gosync/internal/api/middleware"
 	"gosync/internal/api/payload"
 	"gosync/internal/api/service"
@@ -11,90 +13,92 @@ import (
 )
 
 type DeviceController struct {
-	deviceService *service.DeviceService
+	devices *service.DeviceService
 }
 
-func NewDeviceController() *DeviceController {
-	return &DeviceController{deviceService: service.NewDeviceService()}
+func NewDeviceController(devices *service.DeviceService) *DeviceController {
+	return &DeviceController{devices: devices}
 }
 
-// Create godoc
-// @Summary      Create a new device
-// @Description  Creates a new device account
-// @Tags         devices
-// @Accept       json
-// @Produce      json
-// @Param        body  body      payload.CreateDeviceRequest  true  "Registration details"
-// @Success      201   {object}  payload.RegisterResponse
-// @Failure      400   {object}  map[string]string
-// @Failure      409   {object}  map[string]string
-// @Router       /devices [post]
+// Create handles POST /devices. A replay of an earlier create returns 200.
 func (c *DeviceController) Create(w http.ResponseWriter, r *http.Request) error {
-	userID := middleware.MustUserID(r)
-
 	var req payload.CreateDeviceRequest
 	if err := httputil.DecodeAndValidate(r, &req); err != nil {
 		return err
 	}
 
-	err := c.deviceService.Create(userID, req.Name)
+	device, created, err := c.devices.Create(r.Context(), middleware.MustUserID(r), dto.CreateDeviceInput{
+		ID:       uuid.MustParse(req.ID), // validated as a UUID above
+		Name:     req.Name,
+		Platform: req.Platform,
+	})
 	if err != nil {
 		return err
 	}
 
-	w.WriteHeader(http.StatusCreated)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	return httputil.WriteJSON(w, status, payload.FromDevice(device))
+}
+
+// List handles GET /devices.
+func (c *DeviceController) List(w http.ResponseWriter, r *http.Request) error {
+	devices, err := c.devices.List(r.Context(), middleware.MustUserID(r))
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, payload.ListDevicesResponse{Devices: payload.FromDevices(devices)})
+}
+
+// Get handles GET /devices/{device_id}.
+func (c *DeviceController) Get(w http.ResponseWriter, r *http.Request) error {
+	deviceID, err := httputil.ParseUUIDParam(r, "device_id")
+	if err != nil {
+		return err
+	}
+
+	device, err := c.devices.Get(r.Context(), middleware.MustUserID(r), deviceID)
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, payload.FromDevice(device))
+}
+
+// Revoke handles DELETE /devices/{device_id}.
+func (c *DeviceController) Revoke(w http.ResponseWriter, r *http.Request) error {
+	deviceID, err := httputil.ParseUUIDParam(r, "device_id")
+	if err != nil {
+		return err
+	}
+
+	if err := c.devices.Revoke(r.Context(), middleware.MustUserID(r), deviceID); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
-// List godoc
-// @Summary      List devices
-// @Description  Retrieves a list of all devices
-// @Tags         devices
-// @Produce      json
-// @Success      200   {object}  payload.ListDevicesResponse
-// @Failure      400   {object}  map[string]string
-// @Failure      401   {object}  map[string]string
-// @Router       /devices [get]
-func (c *DeviceController) List(w http.ResponseWriter, r *http.Request) error {
-	userID := middleware.MustUserID(r)
-
-	var req payload.LoginRequest
+// PutSyncState handles PUT /devices/{device_id}/sync-state.
+func (c *DeviceController) PutSyncState(w http.ResponseWriter, r *http.Request) error {
+	deviceID, err := httputil.ParseUUIDParam(r, "device_id")
+	if err != nil {
+		return err
+	}
+	var req payload.PutSyncStateRequest
 	if err := httputil.DecodeAndValidate(r, &req); err != nil {
 		return err
 	}
 
-	devices, err := c.deviceService.List(userID)
-	if err != nil {
-		return err
-	}
-
-	return json.NewEncoder(w).Encode(payload.ListDevicesResponse{
-		Devices: payload.FromDeviceDTOSlice(devices),
+	err = c.devices.PutSyncState(r.Context(), middleware.MustUserID(r), deviceID, dto.SyncStateInput{
+		LibraryID: uuid.MustParse(req.LibraryID), // validated as a UUID above
+		AckedSeq:  *req.AckedSeq,
+		RootHash:  req.RootHash,
 	})
-}
-
-// Get godoc
-// @Summary      Get device
-// @Description  Retrieves a device by ID
-// @Tags         devices
-// @Produce      json
-// @Param        id  	path  string  true  "Device ID"
-// @Success      200   {object}  payload.GetDeviceResponse
-// @Failure      400   {object}  map[string]string
-// @Failure      401   {object}  map[string]string
-// @Router       /devices/{id} [get]
-func (c *DeviceController) Get(w http.ResponseWriter, r *http.Request) error {
-	userID := middleware.MustUserID(r)
-
-	deviceID, err := httputil.ParseUUIDParam(r, "id")
 	if err != nil {
 		return err
 	}
-
-	device, err := c.deviceService.Get(userID, deviceID)
-	if err != nil {
-		return err
-	}
-
-	return json.NewEncoder(w).Encode(payload.FromDeviceDTO(device))
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }

@@ -1,38 +1,47 @@
+// Package database opens the Postgres connection and applies migrations.
 package database
 
 import (
+	"context"
 	"fmt"
+	"time"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-
-	"gosync/internal/config"
 )
 
-var globalDB *gorm.DB
-
-func Connect() (*gorm.DB, error) {
-	cfg := config.Get()
-
-	dsn := fmt.Sprintf(
-		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		cfg.PostgresHost(), cfg.PostgresPort(), cfg.PostgresUser(), cfg.PostgresPassword(), cfg.PostgresDb(), cfg.PostgresSslmode(),
-	)
-
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		DisableForeignKeyConstraintWhenMigrating: true,
+// Open connects to Postgres at url (a postgres:// URL) and checks the
+// connection.
+func Open(ctx context.Context, url string) (*gorm.DB, error) {
+	db, err := gorm.Open(postgres.Open(url), &gorm.Config{
+		Logger: newQueryLogger(),
+		// Timestamps come back in UTC so API responses are consistent.
+		NowFunc: func() time.Time { return time.Now().UTC() },
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connecting to database: %w", err)
 	}
-	globalDB = db
 
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, err
+	}
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(25)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+
+	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("pinging database: %w", err)
+	}
 	return db, nil
 }
 
-func GetDB() (*gorm.DB, error) {
-	if globalDB == nil {
-		return nil, fmt.Errorf("database not connected")
+// Close closes db's connection pool.
+func Close(db *gorm.DB) error {
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
 	}
-	return globalDB, nil
+	return sqlDB.Close()
 }

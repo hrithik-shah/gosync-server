@@ -16,64 +16,89 @@ import (
 )
 
 var (
-	Q            = new(Query)
-	Device       *device
-	Directory    *directory
-	Event        *event
-	File         *file
-	FileVersion  *fileVersion
-	RefreshToken *refreshToken
-	User         *user
+	Q                 = new(Query)
+	Device            *device
+	DeviceSyncState   *deviceSyncState
+	Directory         *directory
+	Event             *event
+	File              *file
+	FileHead          *fileHead
+	FileVersion       *fileVersion
+	FileVersionParent *fileVersionParent
+	Library           *library
+	LibraryMember     *libraryMember
+	RefreshToken      *refreshToken
+	User              *user
 )
 
 func SetDefault(db *gorm.DB, opts ...gen.DOOption) {
 	*Q = *Use(db, opts...)
 	Device = &Q.Device
+	DeviceSyncState = &Q.DeviceSyncState
 	Directory = &Q.Directory
 	Event = &Q.Event
 	File = &Q.File
+	FileHead = &Q.FileHead
 	FileVersion = &Q.FileVersion
+	FileVersionParent = &Q.FileVersionParent
+	Library = &Q.Library
+	LibraryMember = &Q.LibraryMember
 	RefreshToken = &Q.RefreshToken
 	User = &Q.User
 }
 
 func Use(db *gorm.DB, opts ...gen.DOOption) *Query {
 	return &Query{
-		db:           db,
-		Device:       newDevice(db, opts...),
-		Directory:    newDirectory(db, opts...),
-		Event:        newEvent(db, opts...),
-		File:         newFile(db, opts...),
-		FileVersion:  newFileVersion(db, opts...),
-		RefreshToken: newRefreshToken(db, opts...),
-		User:         newUser(db, opts...),
+		db:                db,
+		Device:            newDevice(db, opts...),
+		DeviceSyncState:   newDeviceSyncState(db, opts...),
+		Directory:         newDirectory(db, opts...),
+		Event:             newEvent(db, opts...),
+		File:              newFile(db, opts...),
+		FileHead:          newFileHead(db, opts...),
+		FileVersion:       newFileVersion(db, opts...),
+		FileVersionParent: newFileVersionParent(db, opts...),
+		Library:           newLibrary(db, opts...),
+		LibraryMember:     newLibraryMember(db, opts...),
+		RefreshToken:      newRefreshToken(db, opts...),
+		User:              newUser(db, opts...),
 	}
 }
 
 type Query struct {
 	db *gorm.DB
 
-	Device       device
-	Directory    directory
-	Event        event
-	File         file
-	FileVersion  fileVersion
-	RefreshToken refreshToken
-	User         user
+	Device            device
+	DeviceSyncState   deviceSyncState
+	Directory         directory
+	Event             event
+	File              file
+	FileHead          fileHead
+	FileVersion       fileVersion
+	FileVersionParent fileVersionParent
+	Library           library
+	LibraryMember     libraryMember
+	RefreshToken      refreshToken
+	User              user
 }
 
 func (q *Query) Available() bool { return q.db != nil }
 
 func (q *Query) clone(db *gorm.DB) *Query {
 	return &Query{
-		db:           db,
-		Device:       q.Device.clone(db),
-		Directory:    q.Directory.clone(db),
-		Event:        q.Event.clone(db),
-		File:         q.File.clone(db),
-		FileVersion:  q.FileVersion.clone(db),
-		RefreshToken: q.RefreshToken.clone(db),
-		User:         q.User.clone(db),
+		db:                db,
+		Device:            q.Device.clone(db),
+		DeviceSyncState:   q.DeviceSyncState.clone(db),
+		Directory:         q.Directory.clone(db),
+		Event:             q.Event.clone(db),
+		File:              q.File.clone(db),
+		FileHead:          q.FileHead.clone(db),
+		FileVersion:       q.FileVersion.clone(db),
+		FileVersionParent: q.FileVersionParent.clone(db),
+		Library:           q.Library.clone(db),
+		LibraryMember:     q.LibraryMember.clone(db),
+		RefreshToken:      q.RefreshToken.clone(db),
+		User:              q.User.clone(db),
 	}
 }
 
@@ -87,36 +112,51 @@ func (q *Query) WriteDB() *Query {
 
 func (q *Query) ReplaceDB(db *gorm.DB) *Query {
 	return &Query{
-		db:           db,
-		Device:       q.Device.replaceDB(db),
-		Directory:    q.Directory.replaceDB(db),
-		Event:        q.Event.replaceDB(db),
-		File:         q.File.replaceDB(db),
-		FileVersion:  q.FileVersion.replaceDB(db),
-		RefreshToken: q.RefreshToken.replaceDB(db),
-		User:         q.User.replaceDB(db),
+		db:                db,
+		Device:            q.Device.replaceDB(db),
+		DeviceSyncState:   q.DeviceSyncState.replaceDB(db),
+		Directory:         q.Directory.replaceDB(db),
+		Event:             q.Event.replaceDB(db),
+		File:              q.File.replaceDB(db),
+		FileHead:          q.FileHead.replaceDB(db),
+		FileVersion:       q.FileVersion.replaceDB(db),
+		FileVersionParent: q.FileVersionParent.replaceDB(db),
+		Library:           q.Library.replaceDB(db),
+		LibraryMember:     q.LibraryMember.replaceDB(db),
+		RefreshToken:      q.RefreshToken.replaceDB(db),
+		User:              q.User.replaceDB(db),
 	}
 }
 
 type queryCtx struct {
-	Device       IDeviceDo
-	Directory    IDirectoryDo
-	Event        IEventDo
-	File         IFileDo
-	FileVersion  IFileVersionDo
-	RefreshToken IRefreshTokenDo
-	User         IUserDo
+	Device            IDeviceDo
+	DeviceSyncState   IDeviceSyncStateDo
+	Directory         IDirectoryDo
+	Event             IEventDo
+	File              IFileDo
+	FileHead          IFileHeadDo
+	FileVersion       IFileVersionDo
+	FileVersionParent IFileVersionParentDo
+	Library           ILibraryDo
+	LibraryMember     ILibraryMemberDo
+	RefreshToken      IRefreshTokenDo
+	User              IUserDo
 }
 
 func (q *Query) WithContext(ctx context.Context) *queryCtx {
 	return &queryCtx{
-		Device:       q.Device.WithContext(ctx),
-		Directory:    q.Directory.WithContext(ctx),
-		Event:        q.Event.WithContext(ctx),
-		File:         q.File.WithContext(ctx),
-		FileVersion:  q.FileVersion.WithContext(ctx),
-		RefreshToken: q.RefreshToken.WithContext(ctx),
-		User:         q.User.WithContext(ctx),
+		Device:            q.Device.WithContext(ctx),
+		DeviceSyncState:   q.DeviceSyncState.WithContext(ctx),
+		Directory:         q.Directory.WithContext(ctx),
+		Event:             q.Event.WithContext(ctx),
+		File:              q.File.WithContext(ctx),
+		FileHead:          q.FileHead.WithContext(ctx),
+		FileVersion:       q.FileVersion.WithContext(ctx),
+		FileVersionParent: q.FileVersionParent.WithContext(ctx),
+		Library:           q.Library.WithContext(ctx),
+		LibraryMember:     q.LibraryMember.WithContext(ctx),
+		RefreshToken:      q.RefreshToken.WithContext(ctx),
+		User:              q.User.WithContext(ctx),
 	}
 }
 

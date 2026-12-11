@@ -31,5 +31,5 @@ go.work.sum
 # .idea/
 # .vscode/
 
-# build artifacts
-/docs
+# build output
+/bin/

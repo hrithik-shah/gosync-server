@@ -232,7 +232,7 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 400 | `invalid_parent` | A version parent doesn't belong to the file |
 | 400 | `invalid_target` | Operation not allowed on this item (e.g. moving the root) |
 | 400 | `missing_device_id` | Mutation without `X-Device-ID` |
-| 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry), `invalid_token` or `missing_token` (log in again). Has a `WWW-Authenticate: Bearer` header |
+| 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry), `invalid_token` or `missing_token` (log in again), or `invalid_credentials` (login: wrong email or password, never says which). Has a `WWW-Authenticate: Bearer` header |
 | 403 | `forbidden` | The caller's library role is too low (e.g. a reader attempting a write) |
 | 403 | `device_revoked` / `device_not_owned` | Bad `X-Device-ID` |
 | 404 | `not_found` | Also returned for items in libraries the caller can't access, and for unknown routes |
@@ -260,7 +260,7 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | Event retention | 10 000 events or 30 days per library, whichever keeps more |
 | Version parents | 32 |
 | JSON request body | 1 MiB |
-| Login / register attempts per client IP | burst of 10, then 10 per minute |
+| Login / register / refresh attempts per client IP | burst of 10, then 10 per minute |
 
 ## 9. Compatibility
 

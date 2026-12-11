@@ -92,7 +92,10 @@ paths:
       operationId: refresh
       security: []
       summary: Rotate a refresh token
-      description: The presented refresh token is revoked and a new pair is issued.
+      description: |
+        The presented refresh token is revoked and a new pair is issued. Each refresh
+        token works once: presenting one that was already rotated is treated as theft,
+        every refresh token of the user is revoked, and the user must log in again.
       requestBody:
         required: true
         content:
@@ -112,6 +115,7 @@ paths:
     post:
       tags: [auth]
       operationId: logout
+      description: Revokes the given refresh token. Idempotent; an unknown or already revoked token also gets `204`.
       requestBody:
         required: true
         content:
@@ -169,6 +173,7 @@ paths:
       tags: [devices]
       operationId: getDevice
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
           description: OK
           content:
@@ -181,6 +186,7 @@ paths:
       operationId: revokeDevice
       description: Revokes the device. Later requests carrying its `X-Device-ID` get `403 device_revoked`.
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '204': { description: Revoked }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -192,7 +198,9 @@ paths:
       tags: [devices]
       operationId: ackSyncState
       summary: Report how far this device has applied a library
-      description: Used for monitoring stale devices. Never holds back event pruning.
+      description: |
+        Used for monitoring stale devices. Never holds back event pruning.
+        `acked_seq` above the library's `head_seq` is `400`; a revoked device gets `403 device_revoked`.
       requestBody:
         required: true
         content:
@@ -202,6 +210,7 @@ paths:
         '204': { description: Recorded }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   # ───────────────────────────── libraries ─────────────────────────────
@@ -231,6 +240,7 @@ paths:
       tags: [libraries]
       operationId: getLibrary
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
           description: OK
           content:
@@ -279,6 +289,7 @@ paths:
       operationId: getDirectory
       description: The root directory's ID is `Library.root_directory_id`. Deleted directories are returned with `deleted_at` set.
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
           description: OK
           headers:
@@ -444,6 +455,7 @@ paths:
       tags: [files]
       operationId: getFile
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
           description: OK
           headers:
@@ -486,6 +498,7 @@ paths:
         - $ref: '#/components/parameters/DeviceIdHeader'
         - $ref: '#/components/parameters/IfMatch'
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
           description: OK
           content:
@@ -602,6 +615,7 @@ paths:
       tags: [versions]
       operationId: getVersion
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
           description: OK
           content:
@@ -709,6 +723,7 @@ paths:
         data: {"head_seq": 1042}
         ```
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
           description: Event stream
           content:
@@ -794,7 +809,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Unauthorized:
-      description: '`unauthorized`; `details.reason` is `token_expired` (refresh and retry), `invalid_token` or `missing_token`'
+      description: '`unauthorized`; `details.reason` is `token_expired` (refresh and retry), `invalid_token` or `missing_token`, or `invalid_credentials` (login only: wrong email or password)'
       headers:
         WWW-Authenticate:
           schema: { type: string, example: 'Bearer realm="gosync"' }
@@ -885,7 +900,11 @@ components:
       required: [email, password, name]
       properties:
         email: { type: string, format: email }
-        password: { type: string, minLength: 8 }
+        password:
+          type: string
+          minLength: 8
+          maxLength: 72
+          description: At most 72 bytes of UTF-8 (a bcrypt limit); longer passwords are rejected, not truncated.
         name: { type: string, minLength: 1, maxLength: 255 }
     RegisterResponse:
       type: object
@@ -924,6 +943,7 @@ components:
         platform:
           type: string
           enum: [macos, ios, web, cli, other]
+          default: other
     Device:
       type: object
       required: [id, name, platform, created_at, last_seen_at, revoked_at, sync_states]
