@@ -17,31 +17,37 @@ type Code string
 
 // Codes from api/PROTOCOL.md §7. Clients branch on these, so never rename one.
 const (
-	CodeInvalidRequest   Code = "invalid_request"
-	CodeInvalidName      Code = "invalid_name"
-	CodeInvalidParent    Code = "invalid_parent"
-	CodeInvalidTarget    Code = "invalid_target"
-	CodeMissingDeviceID  Code = "missing_device_id"
-	CodeUnauthorized     Code = "unauthorized"
-	CodeForbidden        Code = "forbidden"
-	CodeDeviceRevoked    Code = "device_revoked"
-	CodeDeviceNotOwned   Code = "device_not_owned"
-	CodeNotFound         Code = "not_found"
-	CodeMethodNotAllowed Code = "method_not_allowed"
-	CodeConflict         Code = "conflict"
-	CodeNameConflict     Code = "name_conflict"
-	CodeIDConflict       Code = "id_conflict"
-	CodeEmailTaken       Code = "email_taken"
-	CodeCycle            Code = "cycle"
-	CodeParentDeleted    Code = "parent_deleted"
-	CodeFileDeleted      Code = "file_deleted"
-	CodeDirectoryDeleted Code = "directory_deleted"
-	CodeCursorExpired    Code = "cursor_expired"
-	CodePrecondition     Code = "precondition_failed"
-	CodePayloadTooLarge  Code = "payload_too_large"
-	CodeRateLimited      Code = "rate_limited"
-	CodeInternal         Code = "internal_error"
-	CodeUnavailable      Code = "unavailable"
+	CodeInvalidRequest      Code = "invalid_request"
+	CodeInvalidName         Code = "invalid_name"
+	CodeInvalidParent       Code = "invalid_parent"
+	CodeInvalidTarget       Code = "invalid_target"
+	CodeMissingDeviceID     Code = "missing_device_id"
+	CodeUnauthorized        Code = "unauthorized"
+	CodeForbidden           Code = "forbidden"
+	CodeDeviceRevoked       Code = "device_revoked"
+	CodeDeviceNotOwned      Code = "device_not_owned"
+	CodeNotFound            Code = "not_found"
+	CodeMethodNotAllowed    Code = "method_not_allowed"
+	CodeConflict            Code = "conflict"
+	CodeNameConflict        Code = "name_conflict"
+	CodeIDConflict          Code = "id_conflict"
+	CodeEmailTaken          Code = "email_taken"
+	CodeCycle               Code = "cycle"
+	CodeParentDeleted       Code = "parent_deleted"
+	CodeFileDeleted         Code = "file_deleted"
+	CodeDirectoryDeleted    Code = "directory_deleted"
+	CodeContentMissing      Code = "content_missing"
+	CodeContentMismatch     Code = "content_mismatch"
+	CodeFileConflict        Code = "file_conflict"
+	CodeQuotaExceeded       Code = "quota_exceeded"
+	CodeLengthRequired      Code = "length_required"
+	CodeRangeNotSatisfiable Code = "range_not_satisfiable"
+	CodeCursorExpired       Code = "cursor_expired"
+	CodePrecondition        Code = "precondition_failed"
+	CodePayloadTooLarge     Code = "payload_too_large"
+	CodeRateLimited         Code = "rate_limited"
+	CodeInternal            Code = "internal_error"
+	CodeUnavailable         Code = "unavailable"
 )
 
 // Reasons sent in details.reason on 401 responses, so a client can tell
@@ -198,6 +204,40 @@ func FileDeleted() *AppError {
 
 func DirectoryDeleted() *AppError {
 	return New(http.StatusConflict, CodeDirectoryDeleted, "directory is deleted; restore it first")
+}
+
+// ContentMissing: a version uses content its library hasn't uploaded
+// (PROTOCOL.md §10.1).
+func ContentMissing(hashes []string) *AppError {
+	return New(http.StatusConflict, CodeContentMissing, "content not uploaded to this library; upload it, then retry").
+		WithDetail("missing", hashes)
+}
+
+// ContentMismatch: uploaded bytes don't match the hash or Content-Length.
+func ContentMismatch(actualHash string, actualSize int64) *AppError {
+	return New(http.StatusBadRequest, CodeContentMismatch, "uploaded bytes don't match the hash in the URL").
+		WithDetail("actual_hash", actualHash).
+		WithDetail("actual_size", actualSize)
+}
+
+// FileConflict: the file has several heads, so "its content" is ambiguous.
+func FileConflict(heads []uuid.UUID) *AppError {
+	return New(http.StatusConflict, CodeFileConflict, "file is in conflict; download a head by version").
+		WithDetail("heads", heads)
+}
+
+func QuotaExceeded(quota, used int64) *AppError {
+	return New(http.StatusForbidden, CodeQuotaExceeded, "upload would exceed the library's quota").
+		WithDetail("quota_bytes", quota).
+		WithDetail("used_bytes", used)
+}
+
+func LengthRequired() *AppError {
+	return New(http.StatusLengthRequired, CodeLengthRequired, "upload needs a Content-Length")
+}
+
+func RangeNotSatisfiable() *AppError {
+	return New(http.StatusRequestedRangeNotSatisfiable, CodeRangeNotSatisfiable, "no requested range overlaps the content")
 }
 
 func CursorExpired() *AppError {

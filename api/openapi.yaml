@@ -1,9 +1,9 @@
 openapi: 3.0.3
 info:
   title: gosync API
-  version: 1.0.0-phase1
+  version: 1.0.0-phase2
   description: |
-    Contract for the gosync sync server, **Phase 1 (metadata-only sync)**.
+    Contract for the gosync sync server, **Phase 2 (full file content)**.
 
     Sync semantics that a schema can't express (version-DAG rules, event
     application, Merkle hash encoding, client sync loop) are specified in
@@ -14,7 +14,10 @@ info:
       versions; retrying a create with the same ID and body is a no-op that
       returns `200` instead of `201`.
     - Every mutation under `/libraries/{library_id}` requires `X-Device-ID` and
-      returns the event sequence number (`seq`) it produced.
+      returns the event sequence number (`seq`) it produced. Content uploads
+      (`PUT /blobs/{hash}`) are the exception: they produce no event.
+    - File content is uploaded by its SHA-256 **before** the version that uses
+      it is created (PROTOCOL.md §10).
     - Hashes are lowercase hex SHA-256 (64 chars).
     - Names are NFC-normalized UTF-8, 1–255 bytes, and must not contain `/` or
       NUL or equal `.` or `..`. Names are case-sensitive on the server.
@@ -24,6 +27,7 @@ info:
       has an `X-Request-ID` header. Any route may also answer `405
       method_not_allowed`, `413 payload_too_large` (JSON bodies over 1 MiB) or
       `500 internal_error`; see PROTOCOL.md §7.
+    - Uploads and downloads that make no progress for 60 seconds are cut off.
 servers:
   - url: /api/v1
 
@@ -37,6 +41,8 @@ tags:
   - name: directories
   - name: files
   - name: versions
+  - name: content
+    description: File content, stored once per SHA-256 (PROTOCOL.md §10)
   - name: sync
 
 paths:
@@ -422,7 +428,11 @@ paths:
     post:
       tags: [files]
       operationId: createFile
-      description: Creates a file and its first version (no parents). Emits `file_created`.
+      description: |
+        Creates a file and its first version (no parents). Emits `file_created`.
+
+        The version's content must already be uploaded to this library
+        (PROTOCOL.md §10); otherwise `409 content_missing` with `details.missing`.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       requestBody:
@@ -552,6 +562,9 @@ paths:
         - Several parents → merge.
 
         Emits `version_created`. Not allowed on a deleted file (`409 file_deleted`).
+
+        The content must already be uploaded to this library (PROTOCOL.md §10);
+        otherwise `409 content_missing` with `details.missing`.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       requestBody:
@@ -623,6 +636,167 @@ paths:
               schema: { $ref: '#/components/schemas/Version' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── content ─────────────────────────────
+  /libraries/{library_id}/blobs/missing:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    post:
+      tags: [content]
+      operationId: findMissingBlobs
+      summary: Which of these hashes still need uploading?
+      description: |
+        Returns the hashes this library has no content for. Upload each with
+        `PUT /blobs/{hash}` before creating a version that uses it.
+
+        Content counts as present only once **this library** has uploaded it
+        (PROTOCOL.md §10.2): content held by other libraries is reported missing.
+        Needs the writer role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hashes]
+              properties:
+                hashes:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  uniqueItems: true
+                  items: { $ref: '#/components/schemas/Hash' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [missing]
+                properties:
+                  missing:
+                    type: array
+                    items: { $ref: '#/components/schemas/Hash' }
+                    description: The requested hashes the library lacks, in request order.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /libraries/{library_id}/blobs/{hash}:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - name: hash
+        in: path
+        required: true
+        description: SHA-256 of the body.
+        schema: { $ref: '#/components/schemas/Hash' }
+    put:
+      tags: [content]
+      operationId: uploadBlob
+      summary: Upload content by its SHA-256
+      description: |
+        Streams the bytes whose SHA-256 is `hash`. Needs a `Content-Length`
+        (`411 length_required` without one) and the writer role.
+
+        The server checks the hash and size before keeping anything: a mismatch
+        stores nothing and returns `400 content_mismatch`. If the library already
+        has this content, the server answers `200` without reading the body.
+        Produces no event: the content becomes visible to other clients through
+        the version that uses it.
+      requestBody:
+        description: The content's bytes; empty for empty content.
+        required: false
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '201':
+          description: Stored for this library
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Blob' }
+        '200':
+          description: The library already had this content
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Blob' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`forbidden`, or `quota_exceeded` (`details`: `{quota_bytes, used_bytes}`)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '411':
+          description: '`length_required`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: '`payload_too_large`: larger than `max_file_size`; `details.limit_bytes`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /libraries/{library_id}/files/{file_id}/content:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+    get:
+      tags: [content]
+      operationId: downloadFile
+      summary: Download the file's current content
+      description: |
+        Serves the file's single head. A file in conflict answers
+        `409 file_conflict` with `details.heads`: download each head by version
+        instead. Deleted files can still be downloaded. See PROTOCOL.md §10.3 for
+        `Range`, `If-Range` and `If-None-Match`.
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfRange'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200': { $ref: '#/components/responses/Content' }
+        '206': { $ref: '#/components/responses/PartialContent' }
+        '304': { $ref: '#/components/responses/NotModified' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: '`file_conflict`: the file has several heads; `details.heads` lists their version IDs'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '416': { $ref: '#/components/responses/RangeNotSatisfiable' }
+
+  /libraries/{library_id}/files/{file_id}/versions/{version_id}/content:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+      - $ref: '#/components/parameters/VersionId'
+    get:
+      tags: [content]
+      operationId: downloadVersion
+      summary: Download one version's content
+      description: |
+        Serves the version's bytes. Versions created before Phase 2 have no
+        stored content and answer `404 not_found`. See PROTOCOL.md §10.3 for
+        `Range`, `If-Range` and `If-None-Match`.
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfRange'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200': { $ref: '#/components/responses/Content' }
+        '206': { $ref: '#/components/responses/PartialContent' }
+        '304': { $ref: '#/components/responses/NotModified' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '416': { $ref: '#/components/responses/RangeNotSatisfiable' }
 
   # ───────────────────────────── sync ─────────────────────────────
   /libraries/{library_id}/sync/plan:
@@ -801,10 +975,28 @@ components:
       required: false
       description: Opaque cursor from a previous page.
       schema: { type: string }
+    Range:
+      name: Range
+      in: header
+      required: false
+      description: 'RFC 9110 byte ranges, e.g. `bytes=0-1023`, `bytes=1024-` or `bytes=-512`.'
+      schema: { type: string }
+    IfRange:
+      name: If-Range
+      in: header
+      required: false
+      description: 'The content ETag (`"<content_hash>"`). Honor `Range` only if the content is still the same.'
+      schema: { type: string }
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: 'The content ETag (`"<content_hash>"`). `304` if unchanged.'
+      schema: { type: string }
 
   responses:
     BadRequest:
-      description: '`invalid_request` (with `details.field` and `details.rule` when one field is at fault), `invalid_name`, `invalid_target`, `invalid_parent`, `missing_device_id`'
+      description: '`invalid_request` (with `details.field` and `details.rule` when one field is at fault), `invalid_name`, `invalid_target`, `invalid_parent`, `missing_device_id`, `content_mismatch` (uploaded bytes don''t match the hash; `details`: `{actual_hash, actual_size}`)'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -834,6 +1026,7 @@ components:
         - `parent_deleted`: target parent is a tombstone
         - `file_deleted`: new version, rename or move on a deleted file
         - `directory_deleted`: rename or move of a deleted directory
+        - `content_missing`: the version's content isn't uploaded to this library (PROTOCOL.md §10); `details.missing` lists the hashes
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -853,6 +1046,44 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
     PreconditionFailed:
       description: '`precondition_failed`; `details.current` holds the current resource'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Content:
+      description: The content
+      headers:
+        ETag:
+          description: '`"<content_hash>"`'
+          schema: { type: string }
+        Accept-Ranges:
+          schema: { type: string, example: bytes }
+        Content-Disposition:
+          description: '`attachment`, with the file name'
+          schema: { type: string }
+      content:
+        application/octet-stream:
+          schema: { type: string, format: binary }
+    PartialContent:
+      description: The requested range (or ranges, as `multipart/byteranges`)
+      headers:
+        ETag:
+          description: '`"<content_hash>"`'
+          schema: { type: string }
+        Content-Range:
+          description: Present for a single range.
+          schema: { type: string, example: bytes 0-1023/4096 }
+      content:
+        application/octet-stream:
+          schema: { type: string, format: binary }
+        multipart/byteranges:
+          schema: { type: string, format: binary }
+    NotModified:
+      description: '`If-None-Match` matched the content ETag'
+    RangeNotSatisfiable:
+      description: '`range_not_satisfiable`: no requested range overlaps the content'
+      headers:
+        Content-Range:
+          schema: { type: string, example: 'bytes */4096' }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -973,7 +1204,7 @@ components:
     # libraries
     Library:
       type: object
-      required: [id, name, root_directory_id, role, head_seq, min_retained_seq, root_hash, created_at]
+      required: [id, name, root_directory_id, role, head_seq, min_retained_seq, root_hash, bytes_used, quota_bytes, created_at]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         name: { type: string }
@@ -984,6 +1215,16 @@ components:
           allOf: [{ $ref: '#/components/schemas/Seq' }]
           description: Oldest seq still stored. Cursors below `min_retained_seq - 1` must Merkle-sync.
         root_hash: { $ref: '#/components/schemas/Hash' }
+        bytes_used:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total size of the distinct content this library holds (PROTOCOL.md §10.5).
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Most `bytes_used` may reach. `0` means unlimited.
         created_at: { type: string, format: date-time }
 
     # directories
@@ -1070,9 +1311,21 @@ components:
       required: [id, size, content_hash, mtime]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
-        size: { type: integer, format: int64, minimum: 0 }
-        content_hash: { $ref: '#/components/schemas/Hash' }
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Must equal the uploaded content's size.
+        content_hash:
+          allOf: [{ $ref: '#/components/schemas/Hash' }]
+          description: SHA-256 of the file's bytes, uploaded to this library first (PROTOCOL.md §10).
         mtime: { type: string, format: date-time }
+    Blob:
+      type: object
+      required: [hash, size]
+      properties:
+        hash: { $ref: '#/components/schemas/Hash' }
+        size: { type: integer, format: int64, minimum: 0 }
     File:
       type: object
       required: [id, library_id, parent_id, name, heads, conflict, merkle_hash, created_at, updated_seq, deleted_at]
@@ -1351,7 +1604,7 @@ components:
 
     ProtocolInfo:
       type: object
-      required: [api_version, merkle_scheme, empty_directory_hash, max_event_page, max_tree_batch, event_replay_threshold]
+      required: [api_version, merkle_scheme, empty_directory_hash, max_event_page, max_tree_batch, event_replay_threshold, max_file_size, max_missing_batch]
       properties:
         api_version: { type: string, example: '1' }
         merkle_scheme: { type: string, example: gosync-merkle-v1 }
@@ -1362,3 +1615,12 @@ components:
           type: integer
           description: K in PROTOCOL.md §4. If more events than this are pending, the plan says `merkle`.
           example: 5000
+        max_file_size:
+          type: integer
+          format: int64
+          description: Largest content a single upload may carry, in bytes.
+          example: 10737418240
+        max_missing_batch:
+          type: integer
+          description: Most hashes per `POST /blobs/missing`.
+          example: 1000

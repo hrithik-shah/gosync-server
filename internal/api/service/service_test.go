@@ -29,7 +29,7 @@ type services struct {
 func newServices(t *testing.T) services {
 	t.Helper()
 	db := testutil.NewDB(t)
-	libraries := service.NewLibraryService(db)
+	libraries := service.NewLibraryService(db, 0)
 	return services{
 		db: db,
 		auth: service.NewAuthService(db, service.AuthConfig{

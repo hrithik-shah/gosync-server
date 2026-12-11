@@ -31,6 +31,7 @@ func newLibrary(db *gorm.DB, opts ...gen.DOOption) library {
 	_library.Name = field.NewString(tableName, "name")
 	_library.EventSeq = field.NewInt64(tableName, "event_seq")
 	_library.MinRetainedSeq = field.NewInt64(tableName, "min_retained_seq")
+	_library.BytesUsed = field.NewInt64(tableName, "bytes_used")
 	_library.CreatedAt = field.NewTime(tableName, "created_at")
 
 	_library.fillFieldMap()
@@ -46,6 +47,7 @@ type library struct {
 	Name           field.String
 	EventSeq       field.Int64
 	MinRetainedSeq field.Int64
+	BytesUsed      field.Int64
 	CreatedAt      field.Time
 
 	fieldMap map[string]field.Expr
@@ -67,6 +69,7 @@ func (l *library) updateTableName(table string) *library {
 	l.Name = field.NewString(table, "name")
 	l.EventSeq = field.NewInt64(table, "event_seq")
 	l.MinRetainedSeq = field.NewInt64(table, "min_retained_seq")
+	l.BytesUsed = field.NewInt64(table, "bytes_used")
 	l.CreatedAt = field.NewTime(table, "created_at")
 
 	l.fillFieldMap()
@@ -92,11 +95,12 @@ func (l *library) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (l *library) fillFieldMap() {
-	l.fieldMap = make(map[string]field.Expr, 5)
+	l.fieldMap = make(map[string]field.Expr, 6)
 	l.fieldMap["id"] = l.ID
 	l.fieldMap["name"] = l.Name
 	l.fieldMap["event_seq"] = l.EventSeq
 	l.fieldMap["min_retained_seq"] = l.MinRetainedSeq
+	l.fieldMap["bytes_used"] = l.BytesUsed
 	l.fieldMap["created_at"] = l.CreatedAt
 }
 

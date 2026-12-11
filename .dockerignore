@@ -5,6 +5,7 @@
 .env.*
 !.env.example
 bin/
+data/
 *.test
 *.out
 coverage.*

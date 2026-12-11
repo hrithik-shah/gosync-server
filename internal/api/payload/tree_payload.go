@@ -103,3 +103,11 @@ func OptionalUUID(s *string) *uuid.UUID {
 	id := uuid.MustParse(*s)
 	return &id
 }
+
+type MissingBlobsRequest struct {
+	Hashes []string `json:"hashes" validate:"required,min=1,max=1000,unique,dive,sha256hex"`
+}
+
+type MissingBlobsResponse struct {
+	Missing []string `json:"missing"`
+}

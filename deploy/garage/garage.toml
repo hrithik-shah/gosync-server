@@ -1,0 +1,19 @@
+# Single-node Garage for the docker compose "garage" profile: S3-compatible
+# content storage for STORAGE_BACKEND=s3. Its secrets come from
+# GARAGE_RPC_SECRET and GARAGE_ADMIN_TOKEN in the environment, never this
+# file. One copy of the data only: back up the garage_data volume.
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "sqlite"
+replication_factor = 1
+
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "[::]:3900"
+
+# Used only by garage-init, inside the compose network.
+[admin]
+api_bind_addr = "[::]:3903"

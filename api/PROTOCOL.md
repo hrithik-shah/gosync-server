@@ -1,4 +1,4 @@
-# gosync Sync Protocol — v1 (Phase 1)
+# gosync Sync Protocol — v1 (Phase 2)
 
 This document and [`openapi.yaml`](./openapi.yaml) together are the contract.
 `openapi.yaml` defines request and response shapes. This document defines the
@@ -13,7 +13,7 @@ Library ── root Directory ──┬── Directory ── …
 
 - **Library**: the unit of sync. It owns one root directory, one event sequence (`seq`) and one Merkle root. Phase 1 gives each user one default library.
 - **Directory / File**: identity rows with a mutable placement (`parent_id`, `name`). Deleting one sets `deleted_at` (a tombstone).
-- **Version**: immutable file content metadata (`size`, `content_hash`, `mtime`) plus `parent_version_ids`. Versions form a DAG per file. Placement is never versioned.
+- **Version**: immutable file content (`size`, `content_hash`, `mtime`) plus `parent_version_ids`. Versions form a DAG per file. Placement is never versioned. `content_hash` is the SHA-256 of the file's bytes, which are uploaded before the version is created (§10).
 - **IDs**: UUIDs. Clients MUST generate the IDs of directories, files, versions and devices they create, which makes retries safe (§6).
 - **Names**: NFC-normalized UTF-8, 1–255 bytes, no `/` or NUL, not `.` or `..`. The server compares names byte for byte, so names are case-sensitive.
   - Clients on case-insensitive filesystems (default macOS/iOS) MUST handle two server names that differ only by case, e.g. by presenting one of them under a suffixed local name.
@@ -213,6 +213,7 @@ The server stores `merkle_hash` on every file and directory row. After each muta
 | Create directory / file / version / device | Yes | Same ID + same body → `200` with the original result. Same ID + different body → `409 id_conflict`. |
 | PATCH rename/move | Yes | Setting the same name or parent again is a no-op. With `If-Match`, a retry after a lost success returns `412`. The client compares `details.current` with what it wanted and treats a match as success. |
 | DELETE | Yes | Deleting a tombstone returns `200` with the original `seq`. |
+| Upload content (`PUT /blobs/{hash}`) | Yes | Content the library already has returns `200` without reading the body. |
 | Restore | Yes | Restoring a live item returns `200` with no new event. Restoring a directory brings back the part of its subtree that the same delete removed; if an ancestor's delete took it, the ancestor stays deleted, so restore it elsewhere or restore the ancestor. |
 
 Clients retry on network errors, `429` and `5xx`, using exponential backoff with jitter. They do not retry other `4xx` responses.
@@ -232,9 +233,11 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 400 | `invalid_parent` | A version parent doesn't belong to the file |
 | 400 | `invalid_target` | Operation not allowed on this item (e.g. moving the root) |
 | 400 | `missing_device_id` | Mutation without `X-Device-ID` |
+| 400 | `content_mismatch` | Uploaded bytes don't hash to the URL's hash, or their length differs from `Content-Length`. Nothing was stored. `details: {actual_hash, actual_size}` |
 | 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry), `invalid_token` or `missing_token` (log in again), or `invalid_credentials` (login: wrong email or password, never says which). Has a `WWW-Authenticate: Bearer` header |
 | 403 | `forbidden` | The caller's library role is too low (e.g. a reader attempting a write) |
 | 403 | `device_revoked` / `device_not_owned` | Bad `X-Device-ID` |
+| 403 | `quota_exceeded` | The upload would take the library past its quota (§10.5). `details: {quota_bytes, used_bytes}` |
 | 404 | `not_found` | Also returned for items in libraries the caller can't access, and for unknown routes |
 | 405 | `method_not_allowed` | Known route, wrong method. Has an `Allow` header |
 | 409 | `name_conflict` | `details: {existing_type, existing_id}` |
@@ -244,9 +247,13 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 409 | `parent_deleted` | Target parent is a tombstone |
 | 409 | `file_deleted` | New version, rename or move on a deleted file. Restore it first |
 | 409 | `directory_deleted` | Rename or move of a deleted directory. Restore it first |
+| 409 | `content_missing` | The version's content isn't uploaded to this library (§10.1). `details.missing` lists the hashes. Upload them, then retry |
+| 409 | `file_conflict` | `GET /files/{id}/content` on a file with several heads. `details.heads` lists their version IDs; download each by version |
 | 410 | `cursor_expired` | Events after the cursor were pruned |
+| 411 | `length_required` | Upload without a `Content-Length` |
 | 412 | `precondition_failed` | `If-Match` mismatch; `details.current` = current resource |
-| 413 | `payload_too_large` | Body exceeds the limit (1 MiB for Phase 1 JSON); `details.limit_bytes` |
+| 413 | `payload_too_large` | Body exceeds the limit: 1 MiB for JSON, `max_file_size` for uploads. `details.limit_bytes` |
+| 416 | `range_not_satisfiable` | No requested byte range overlaps the content. Has `Content-Range: bytes */<size>` |
 | 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP |
 | 500 | `internal_error` | Server bug or outage; safe to retry idempotent requests (§6) |
 
@@ -261,6 +268,11 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | Event retention | 10 000 events or 30 days per library, whichever keeps more |
 | Version parents | 32 |
 | JSON request body | 1 MiB |
+| Content per upload (`max_file_size`) | 10 GiB (`MAX_FILE_SIZE`) |
+| Hashes per `POST /blobs/missing` (`max_missing_batch`) | 1000 |
+| Library quota | Unlimited (`LIBRARY_QUOTA`); each library reports its own as `quota_bytes` |
+| Uploaded content no version uses | Collected after 24 hours (`BLOB_GC_GRACE`) |
+| Upload or download making no progress | Cut off after 60 seconds |
 | Login / register / refresh attempts per client IP | burst of 10, then 10 per minute |
 
 ## 9. Compatibility
@@ -268,4 +280,49 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 - `/api/v1` changes are additive only: new optional request fields, new response fields, new event types and new error codes.
 - Clients MUST ignore unknown response fields and unknown event types (§3.2).
 - A change to the hash encoding is a new `merkle_scheme`, advertised in `/meta/protocol`. It never changes `v1` silently.
-- Phase 2 adds `content_state` and upload/commit endpoints to versions. Phase 1 clients keep working because metadata-only versions are reported as `committed`.
+- **Phase 2 made one deliberate break**, before any client shipped: a version can only be created once its content is uploaded (§10), so a Phase 1 client that sends metadata alone now gets `409 content_missing`. `content_hash` must now be the real SHA-256 of the bytes. Versions created before Phase 2 keep working for sync but have no content to download.
+
+## 10. Content
+
+Phase 2 stores file content. A version's bytes are kept as content-addressed **blobs**, keyed by SHA-256. Each version has a manifest of chunks. In Phase 2 every version has exactly one chunk, the whole file, whose hash is the version's `content_hash`. Phase 4 adds content-defined chunking without changing downloads.
+
+### 10.1 Uploading a version
+
+1. Compute the file's SHA-256 and size.
+2. `POST /blobs/missing {"hashes": [h, …]}` returns the hashes this library still needs. Clients uploading many files SHOULD batch them here, up to `max_missing_batch`.
+3. For each missing hash, `PUT /blobs/{h}` with the bytes and a `Content-Length`. The server hashes the stream and keeps nothing unless both the hash and the length match.
+4. Create the file or version as in Phase 1, with `content_hash = h` and `size` = the content's size. Without the content the server answers `409 content_missing` (`details.missing`); a size that differs from the content's answers `400 invalid_request` (`details: {field: size, rule: content_size}`).
+
+Empty files are no exception: upload zero bytes under `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, the SHA-256 of nothing.
+
+Uploads produce no events. Other clients learn about content through the `version_created` or `file_created` event of the version that uses it.
+
+If step 4 doesn't happen within the grace period (§10.4), the upload is collected and step 4 answers `409 content_missing`; upload again.
+
+### 10.2 Deduplication and privacy
+
+The server stores each distinct content once, however many libraries upload it. Access is still **per library**: a library has a hash only after one of its writers uploaded those bytes to it.
+
+- `POST /blobs/missing` reports by library, so it never reveals what other libraries hold.
+- A version may only use content its own library has. Knowing a hash never grants its bytes.
+- Re-uploading content another library already has transfers the bytes again; the server checks them and keeps a single copy. Re-uploading content the same library has is skipped (`200` without reading the body).
+
+### 10.3 Downloading
+
+- `GET /files/{id}/versions/{v}/content` serves one version.
+- `GET /files/{id}/content` serves the file's head. A file in conflict answers `409 file_conflict` with `details.heads`.
+- Content of deleted files stays downloadable until it is purged (not before Phase 5).
+- **Headers:** `Content-Type: application/octet-stream` always (the server never guesses a type), `Content-Disposition: attachment` with the file name, `ETag: "<content_hash>"`, `Accept-Ranges: bytes`.
+- **Ranges** (RFC 9110): `Range: bytes=a-b`, `bytes=a-` and `bytes=-n`, also several at once (answered as `multipart/byteranges`). A range past the end answers `416 range_not_satisfiable`.
+- **Resuming:** send `Range: bytes=<received>-` with `If-Range: "<content_hash>"`. Version content never changes, so this only matters for `/files/{id}/content`, whose head may move between requests. If it did, the server sends the whole new content with `200` instead of a mismatched range.
+- **Caching:** `If-None-Match: "<content_hash>"` answers `304` when unchanged.
+
+### 10.4 Garbage collection
+
+- **Unused uploads:** content that no version in its library uses is removed from that library once it has gone unused for the grace period (24 hours by default). Re-uploading it, even when the server skips the body, restarts the period.
+- **Used content** is kept while any version uses it. Phase 2 never deletes versions, so in practice that is forever; snapshots and purging in Phase 5 change this.
+- **Stored bytes** are deleted once no library has the content and no version uses it.
+
+### 10.5 Quotas
+
+A library's `bytes_used` is the total size of the distinct content it holds: each hash counts once per library, however many versions use it. Uploads not yet collected count too. An upload that would take `bytes_used` past `quota_bytes` (when that is non-zero) answers `403 quota_exceeded` and stores nothing.

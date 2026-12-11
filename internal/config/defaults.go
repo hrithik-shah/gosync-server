@@ -15,6 +15,15 @@ var Defaults = Config{
 	eventRetentionAge:   30 * 24 * time.Hour,
 	eventPruneInterval:  time.Hour,
 
+	storageBackend: "local",
+	storageDir:     "./data/blobs",
+	s3Region:       "us-east-1",
+
+	maxFileSize:    10 << 30, // 10 GiB
+	libraryQuota:   0,        // unlimited
+	blobGCGrace:    24 * time.Hour,
+	blobGCInterval: time.Hour,
+
 	postgresHost:    "localhost",
 	postgresPort:    "5432",
 	postgresUser:    "postgres",

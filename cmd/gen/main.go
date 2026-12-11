@@ -52,6 +52,9 @@ func main() {
 		models.FileVersion{},
 		models.FileVersionParent{},
 		models.Event{},
+		models.Blob{},
+		models.LibraryBlob{},
+		models.VersionChunk{},
 	)
 
 	g.Execute()

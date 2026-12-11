@@ -1,9 +1,15 @@
 package config
 
+import "time"
+
 const (
-	// MaxRequestBodyBytes caps JSON request bodies. Phase 1 requests are
-	// metadata only; Phase 2 upload routes will set their own, larger limit.
+	// MaxRequestBodyBytes caps JSON request bodies. Content uploads raise
+	// their own limit to MAX_FILE_SIZE.
 	MaxRequestBodyBytes = 1 << 20 // 1 MiB
+
+	// TransferIdleTimeout cuts off an upload or download that makes no
+	// progress for this long (PROTOCOL.md §8).
+	TransferIdleTimeout = 60 * time.Second
 
 	// Login, register and refresh are limited per client IP to slow
 	// password guessing: a burst of AuthRateLimitBurst, refilled at
@@ -39,4 +45,7 @@ const (
 	MaxChildrenPage     = 1000
 	DefaultVersionPage  = 100
 	MaxVersionPage      = 500
+
+	// MaxMissingBatch caps the hashes in one POST /blobs/missing.
+	MaxMissingBatch = 1000
 )

@@ -84,48 +84,86 @@ func Code(err error) string {
 }
 
 func (c *Client) call(ctx context.Context, method, path string, body, out any) error {
-	var r io.Reader
+	var data []byte
 	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if data, err = json.Marshal(body); err != nil {
 			return err
 		}
-		r = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+"/api/v1/libraries/"+c.LibraryID.String()+path, r)
+	resp, err := c.send(ctx, method, path, "application/json", data)
 	if err != nil {
 		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("X-Device-ID", c.DeviceID.String())
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode >= 400 {
-		var e struct{ Code string }
-		_ = json.Unmarshal(data, &e)
-		return &APIError{Status: resp.StatusCode, Code: e.Code, Body: string(data)}
 	}
 	if out != nil {
-		return json.Unmarshal(data, out)
+		return json.Unmarshal(resp, out)
 	}
 	return nil
 }
 
+// send makes a request under the library and returns the body of a 2xx
+// response, or an *APIError.
+func (c *Client) send(ctx context.Context, method, path, contentType string, body []byte) ([]byte, error) {
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+"/api/v1/libraries/"+c.LibraryID.String()+path, r)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("X-Device-ID", c.DeviceID.String())
+	if body != nil {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		var e struct{ Code string }
+		_ = json.Unmarshal(data, &e)
+		return nil, &APIError{Status: resp.StatusCode, Code: e.Code, Body: string(data)}
+	}
+	return data, nil
+}
+
 // ── push: local changes, applied locally from the server's response ──
 
-func newVersion(content string) map[string]any {
+// newVersion uploads content if the library lacks it (PROTOCOL.md §10.1)
+// and returns a version body for it.
+func (c *Client) newVersion(ctx context.Context, content string) (map[string]any, error) {
 	h := sha256.Sum256([]byte(content))
-	return map[string]any{"id": uuid.New(), "size": len(content), "content_hash": hex.EncodeToString(h[:]), "mtime": time.Now().UTC()}
+	hash := hex.EncodeToString(h[:])
+	var missing struct{ Missing []string }
+	if err := c.call(ctx, "POST", "/blobs/missing", map[string]any{"hashes": []string{hash}}, &missing); err != nil {
+		return nil, err
+	}
+	if len(missing.Missing) > 0 {
+		if _, err := c.send(ctx, "PUT", "/blobs/"+hash, "application/octet-stream", []byte(content)); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{"id": uuid.New(), "size": len(content), "content_hash": hash, "mtime": time.Now().UTC()}, nil
+}
+
+// Download returns a version's content, checked against its hash.
+func (c *Client) Download(ctx context.Context, fileID, versionID uuid.UUID) ([]byte, error) {
+	data, err := c.send(ctx, "GET", "/files/"+fileID.String()+"/versions/"+versionID.String()+"/content", "", nil)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.Sum256(data)
+	if want := c.versions[versionID].ContentHash; hex.EncodeToString(h[:]) != want {
+		return nil, fmt.Errorf("downloaded content of version %s hashes to %x, want %s", versionID, h, want)
+	}
+	return data, nil
 }
 
 func (c *Client) Mkdir(ctx context.Context, parent uuid.UUID, name string) (uuid.UUID, error) {
@@ -141,7 +179,11 @@ func (c *Client) Mkdir(ctx context.Context, parent uuid.UUID, name string) (uuid
 func (c *Client) CreateFile(ctx context.Context, parent uuid.UUID, name, content string) (uuid.UUID, error) {
 	var out dto.FileMutation
 	id := uuid.New()
-	err := c.call(ctx, "POST", "/files", map[string]any{"id": id, "parent_id": parent, "name": name, "version": newVersion(content)}, &out)
+	version, err := c.newVersion(ctx, content)
+	if err != nil {
+		return id, err
+	}
+	err = c.call(ctx, "POST", "/files", map[string]any{"id": id, "parent_id": parent, "name": name, "version": version}, &out)
 	if err == nil {
 		c.applyFile(out.File)
 	}
@@ -155,10 +197,13 @@ func (c *Client) Edit(ctx context.Context, fileID uuid.UUID, content string) err
 	if !ok {
 		return fmt.Errorf("edit: unknown file %s", fileID)
 	}
-	body := newVersion(content)
+	body, err := c.newVersion(ctx, content)
+	if err != nil {
+		return err
+	}
 	body["parent_version_ids"] = f.Heads
 	var out dto.VersionMutation
-	err := c.call(ctx, "POST", "/files/"+fileID.String()+"/versions", body, &out)
+	err = c.call(ctx, "POST", "/files/"+fileID.String()+"/versions", body, &out)
 	if err == nil {
 		c.applyFile(out.File)
 	}

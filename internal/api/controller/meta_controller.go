@@ -9,9 +9,13 @@ import (
 	"gosync/internal/merkle"
 )
 
-type MetaController struct{}
+type MetaController struct {
+	maxFileSize int64
+}
 
-func NewMetaController() *MetaController { return &MetaController{} }
+func NewMetaController(maxFileSize int64) *MetaController {
+	return &MetaController{maxFileSize: maxFileSize}
+}
 
 // Protocol handles GET /meta/protocol: the constants clients must agree
 // with (api/PROTOCOL.md §8).
@@ -23,5 +27,7 @@ func (c *MetaController) Protocol(w http.ResponseWriter, r *http.Request) error 
 		MaxEventPage:         config.MaxEventPage,
 		MaxTreeBatch:         config.MaxTreeBatch,
 		EventReplayThreshold: config.EventReplayThreshold,
+		MaxFileSize:          c.maxFileSize,
+		MaxMissingBatch:      config.MaxMissingBatch,
 	})
 }

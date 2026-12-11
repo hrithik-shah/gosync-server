@@ -33,3 +33,6 @@ go.work.sum
 
 # build output
 /bin/
+
+# local content storage (STORAGE_DIR)
+/data/

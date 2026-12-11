@@ -17,16 +17,19 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # --- runtime stage ---
 FROM alpine:3.22
 
-RUN addgroup -S gosync && adduser -S -G gosync -H -s /sbin/nologin gosync
+RUN addgroup -S gosync && adduser -S -G gosync -H -s /sbin/nologin gosync && \
+    mkdir -p /data/blobs && chown gosync:gosync /data/blobs
 
 COPY --from=builder /out/gosync /out/gosync-migrate /usr/local/bin/
 
 USER gosync
 
-ENV APP_PORT=8080
+# Local content storage. Mount a volume here (compose does), or use S3.
+ENV APP_PORT=8080 STORAGE_DIR=/data/blobs
 EXPOSE 8080
 
-# /health is liveness only; /ready also checks the database.
+# /health is liveness only; /ready also checks the database and content
+# storage.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
     CMD wget -qO- "http://127.0.0.1:${APP_PORT}/health" > /dev/null || exit 1
 

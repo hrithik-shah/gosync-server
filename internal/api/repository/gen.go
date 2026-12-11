@@ -17,6 +17,7 @@ import (
 
 var (
 	Q                 = new(Query)
+	Blob              *blob
 	Device            *device
 	DeviceSyncState   *deviceSyncState
 	Directory         *directory
@@ -26,13 +27,16 @@ var (
 	FileVersion       *fileVersion
 	FileVersionParent *fileVersionParent
 	Library           *library
+	LibraryBlob       *libraryBlob
 	LibraryMember     *libraryMember
 	RefreshToken      *refreshToken
 	User              *user
+	VersionChunk      *versionChunk
 )
 
 func SetDefault(db *gorm.DB, opts ...gen.DOOption) {
 	*Q = *Use(db, opts...)
+	Blob = &Q.Blob
 	Device = &Q.Device
 	DeviceSyncState = &Q.DeviceSyncState
 	Directory = &Q.Directory
@@ -42,14 +46,17 @@ func SetDefault(db *gorm.DB, opts ...gen.DOOption) {
 	FileVersion = &Q.FileVersion
 	FileVersionParent = &Q.FileVersionParent
 	Library = &Q.Library
+	LibraryBlob = &Q.LibraryBlob
 	LibraryMember = &Q.LibraryMember
 	RefreshToken = &Q.RefreshToken
 	User = &Q.User
+	VersionChunk = &Q.VersionChunk
 }
 
 func Use(db *gorm.DB, opts ...gen.DOOption) *Query {
 	return &Query{
 		db:                db,
+		Blob:              newBlob(db, opts...),
 		Device:            newDevice(db, opts...),
 		DeviceSyncState:   newDeviceSyncState(db, opts...),
 		Directory:         newDirectory(db, opts...),
@@ -59,15 +66,18 @@ func Use(db *gorm.DB, opts ...gen.DOOption) *Query {
 		FileVersion:       newFileVersion(db, opts...),
 		FileVersionParent: newFileVersionParent(db, opts...),
 		Library:           newLibrary(db, opts...),
+		LibraryBlob:       newLibraryBlob(db, opts...),
 		LibraryMember:     newLibraryMember(db, opts...),
 		RefreshToken:      newRefreshToken(db, opts...),
 		User:              newUser(db, opts...),
+		VersionChunk:      newVersionChunk(db, opts...),
 	}
 }
 
 type Query struct {
 	db *gorm.DB
 
+	Blob              blob
 	Device            device
 	DeviceSyncState   deviceSyncState
 	Directory         directory
@@ -77,9 +87,11 @@ type Query struct {
 	FileVersion       fileVersion
 	FileVersionParent fileVersionParent
 	Library           library
+	LibraryBlob       libraryBlob
 	LibraryMember     libraryMember
 	RefreshToken      refreshToken
 	User              user
+	VersionChunk      versionChunk
 }
 
 func (q *Query) Available() bool { return q.db != nil }
@@ -87,6 +99,7 @@ func (q *Query) Available() bool { return q.db != nil }
 func (q *Query) clone(db *gorm.DB) *Query {
 	return &Query{
 		db:                db,
+		Blob:              q.Blob.clone(db),
 		Device:            q.Device.clone(db),
 		DeviceSyncState:   q.DeviceSyncState.clone(db),
 		Directory:         q.Directory.clone(db),
@@ -96,9 +109,11 @@ func (q *Query) clone(db *gorm.DB) *Query {
 		FileVersion:       q.FileVersion.clone(db),
 		FileVersionParent: q.FileVersionParent.clone(db),
 		Library:           q.Library.clone(db),
+		LibraryBlob:       q.LibraryBlob.clone(db),
 		LibraryMember:     q.LibraryMember.clone(db),
 		RefreshToken:      q.RefreshToken.clone(db),
 		User:              q.User.clone(db),
+		VersionChunk:      q.VersionChunk.clone(db),
 	}
 }
 
@@ -113,6 +128,7 @@ func (q *Query) WriteDB() *Query {
 func (q *Query) ReplaceDB(db *gorm.DB) *Query {
 	return &Query{
 		db:                db,
+		Blob:              q.Blob.replaceDB(db),
 		Device:            q.Device.replaceDB(db),
 		DeviceSyncState:   q.DeviceSyncState.replaceDB(db),
 		Directory:         q.Directory.replaceDB(db),
@@ -122,13 +138,16 @@ func (q *Query) ReplaceDB(db *gorm.DB) *Query {
 		FileVersion:       q.FileVersion.replaceDB(db),
 		FileVersionParent: q.FileVersionParent.replaceDB(db),
 		Library:           q.Library.replaceDB(db),
+		LibraryBlob:       q.LibraryBlob.replaceDB(db),
 		LibraryMember:     q.LibraryMember.replaceDB(db),
 		RefreshToken:      q.RefreshToken.replaceDB(db),
 		User:              q.User.replaceDB(db),
+		VersionChunk:      q.VersionChunk.replaceDB(db),
 	}
 }
 
 type queryCtx struct {
+	Blob              IBlobDo
 	Device            IDeviceDo
 	DeviceSyncState   IDeviceSyncStateDo
 	Directory         IDirectoryDo
@@ -138,13 +157,16 @@ type queryCtx struct {
 	FileVersion       IFileVersionDo
 	FileVersionParent IFileVersionParentDo
 	Library           ILibraryDo
+	LibraryBlob       ILibraryBlobDo
 	LibraryMember     ILibraryMemberDo
 	RefreshToken      IRefreshTokenDo
 	User              IUserDo
+	VersionChunk      IVersionChunkDo
 }
 
 func (q *Query) WithContext(ctx context.Context) *queryCtx {
 	return &queryCtx{
+		Blob:              q.Blob.WithContext(ctx),
 		Device:            q.Device.WithContext(ctx),
 		DeviceSyncState:   q.DeviceSyncState.WithContext(ctx),
 		Directory:         q.Directory.WithContext(ctx),
@@ -154,9 +176,11 @@ func (q *Query) WithContext(ctx context.Context) *queryCtx {
 		FileVersion:       q.FileVersion.WithContext(ctx),
 		FileVersionParent: q.FileVersionParent.WithContext(ctx),
 		Library:           q.Library.WithContext(ctx),
+		LibraryBlob:       q.LibraryBlob.WithContext(ctx),
 		LibraryMember:     q.LibraryMember.WithContext(ctx),
 		RefreshToken:      q.RefreshToken.WithContext(ctx),
 		User:              q.User.WithContext(ctx),
+		VersionChunk:      q.VersionChunk.WithContext(ctx),
 	}
 }
 

@@ -67,7 +67,26 @@ func (l *lib) mkdir(parent, name string) dto.DirectoryMutation {
 	return out
 }
 
-func newVersionBody(content string) map[string]any {
+// upload puts content into the library and returns its hash.
+func (l *lib) upload(content string) string {
+	l.t.Helper()
+	hash := contentHash(content)
+	if resp := l.do("PUT", "/blobs/"+hash, content, octetStream); resp.Status != 201 && resp.Status != 200 {
+		l.t.Fatalf("upload: status %d: %s", resp.Status, resp.Body)
+	}
+	return hash
+}
+
+func octetStream(r *testutil.Request) { r.ContentType = "application/octet-stream" }
+
+// newVersionBody uploads content and returns a version body using it.
+func (l *lib) newVersionBody(content string) map[string]any {
+	l.t.Helper()
+	l.upload(content)
+	return newVersionBodyNoUpload(content)
+}
+
+func newVersionBodyNoUpload(content string) map[string]any {
 	return map[string]any{"id": uuid.NewString(), "size": len(content), "content_hash": contentHash(content),
 		"mtime": time.Now().UTC().Format(time.RFC3339Nano)}
 }
@@ -76,13 +95,13 @@ func (l *lib) createFile(parent, name, content string) dto.FileMutation {
 	l.t.Helper()
 	var out dto.FileMutation
 	l.do("POST", "/files", map[string]any{"id": uuid.NewString(), "parent_id": parent, "name": name,
-		"version": newVersionBody(content)}).Want(l.t, 201).JSON(l.t, &out)
+		"version": l.newVersionBody(content)}).Want(l.t, 201).JSON(l.t, &out)
 	return out
 }
 
 func (l *lib) newVersion(fileID string, parents []uuid.UUID, content string) *testutil.Response {
 	l.t.Helper()
-	body := newVersionBody(content)
+	body := l.newVersionBody(content)
 	body["parent_version_ids"] = parents
 	return l.do("POST", "/files/"+fileID+"/versions", body)
 }
@@ -129,7 +148,7 @@ func TestDirectories(t *testing.T) {
 
 	t.Run("names are unique across files and directories", func(t *testing.T) {
 		e := l.do("POST", "/files", map[string]any{"id": uuid.NewString(), "parent_id": root, "name": "Documents",
-			"version": newVersionBody("x")}).Expect(t, 409, "name_conflict")
+			"version": newVersionBodyNoUpload("x")}).Expect(t, 409, "name_conflict")
 		if e.Details["existing_type"] != "directory" || e.Details["existing_id"] != id {
 			t.Errorf("details = %v", e.Details)
 		}
@@ -334,7 +353,7 @@ func TestFilesAndVersions(t *testing.T) {
 	}
 
 	t.Run("version replay and conflicts", func(t *testing.T) {
-		body := newVersionBody("again")
+		body := l.newVersionBody("again")
 		body["parent_version_ids"] = []uuid.UUID{merge.Version.ID}
 		var first, second dto.VersionMutation
 		l.do("POST", "/files/"+fid+"/versions", body).Want(t, 201).JSON(t, &first)

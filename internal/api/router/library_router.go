@@ -7,13 +7,16 @@ type libraryControllers struct {
 	directory *controller.DirectoryController
 	file      *controller.FileController
 	sync      *controller.SyncController
+	content   *controller.ContentController
 }
 
 // LibraryRoutes registers the library endpoints. Everything under
 // /{library_id} runs behind requireAccess, which rejects callers who
 // aren't members. Mutations also need writer access and a registered,
-// non-revoked X-Device-ID, which becomes the events' origin.
-func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWriter, requireDevice Middleware) {
+// non-revoked X-Device-ID, which becomes the events' origin. Content
+// uploads produce no events, so they need writer access but no device;
+// uploadLimit raises their body cap from the JSON limit to the file limit.
+func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWriter, requireDevice, uploadLimit Middleware) {
 	r.Get("/", c.library.List)
 	r.Route("/{library_id}", func(lib *AppRouter) {
 		lib.Use(requireAccess)
@@ -36,6 +39,12 @@ func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWri
 		write.Post("/files/{file_id}/versions", c.file.CreateVersion)
 		lib.Get("/files/{file_id}/versions", c.file.ListVersions)
 		lib.Get("/files/{file_id}/versions/{version_id}", c.file.GetVersion)
+
+		upload := lib.With(requireWriter)
+		upload.Post("/blobs/missing", c.content.Missing)
+		upload.With(uploadLimit).Put("/blobs/{hash}", c.content.Upload)
+		lib.Get("/files/{file_id}/content", c.content.DownloadFile)
+		lib.Get("/files/{file_id}/versions/{version_id}/content", c.content.DownloadVersion)
 
 		// Sync only reads: readers can sync too, and need no device.
 		lib.Post("/sync/plan", c.sync.Plan)

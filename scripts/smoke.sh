@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Smoke-tests a running server end to end: health, readiness, register,
-# login, device registration, the default library, and a metadata sync
-# round trip (folder, file, new version, sync plan, events, tree).
+# login, device registration, the default library, content upload and
+# download (including a 20 MiB file), and a sync round trip (folder, file,
+# new version, sync plan, events, tree).
 #
 #   scripts/smoke.sh [base-url]     (default: http://localhost:${APP_PORT:-8080})
 #
@@ -10,8 +11,12 @@ set -euo pipefail
 
 BASE="${1:-http://localhost:${APP_PORT:-8080}}"
 API="$BASE/api/v1"
-BODY_FILE="$(mktemp)"
-trap 'rm -f -- "$BODY_FILE"' EXIT
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+BODY_FILE="$WORK/body"
+
+if command -v sha256sum > /dev/null; then sha() { sha256sum "$1" | cut -d' ' -f1; }
+else sha() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -59,8 +64,41 @@ root_id=$(jq -r '.libraries[0].root_directory_id' <<<"$libs")
 empty_hash=$(jq -r .empty_directory_hash <<<"$proto")
 new_id() { tr '[:upper:]' '[:lower:]' <<<"$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)"; }
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-hash1=$(printf 'one' | shasum -a 256 2>/dev/null | cut -d' ' -f1 || printf 'one' | sha256sum | cut -d' ' -f1)
-hash2=$(printf 'two' | shasum -a 256 2>/dev/null | cut -d' ' -f1 || printf 'two' | sha256sum | cut -d' ' -f1)
+
+# ── Phase 2: content ──
+# upload FILE EXPECTED_STATUS -> prints the body
+upload() {
+  local file=$1 want=$2 hash got
+  hash=$(sha "$file")
+  got=$(curl -sS -o "$BODY_FILE" -w '%{http_code}' -X PUT "$API$lib/blobs/$hash" \
+    -H 'Content-Type: application/octet-stream' -H "Authorization: Bearer $access" \
+    --data-binary "@$file") || fail "upload $file: request failed"
+  [[ $got == "$want" ]] || fail "upload $file: status $got, want $want: $(cat "$BODY_FILE")"
+  cat "$BODY_FILE"
+}
+# download PATH EXPECTED_STATUS OUT [curl args...]
+download() {
+  local path=$1 want=$2 out=$3 got
+  shift 3
+  got=$(curl -sS -o "$out" -w '%{http_code}' "$API$lib$path" -H "Authorization: Bearer $access" "$@") \
+    || fail "GET $path: request failed"
+  [[ $got == "$want" ]] || fail "GET $path: status $got, want $want: $(cat "$out")"
+}
+
+printf 'one' > "$WORK/one"
+printf 'two' > "$WORK/two"
+head -c $((20 << 20)) /dev/urandom > "$WORK/big"
+hash1=$(sha "$WORK/one")
+hash2=$(sha "$WORK/two")
+hash_big=$(sha "$WORK/big")
+
+missing=$(call POST "$lib/blobs/missing" 200 "{\"hashes\":[\"$hash1\",\"$hash2\"]}" "$access")
+[[ $(jq -r '.missing | length' <<<"$missing") == 2 ]] || fail "new library should be missing both hashes: $missing"
+upload "$WORK/one" 201 > /dev/null
+upload "$WORK/one" 200 > /dev/null
+upload "$WORK/big" 201 > /dev/null
+missing=$(call POST "$lib/blobs/missing" 200 "{\"hashes\":[\"$hash1\",\"$hash2\"]}" "$access")
+[[ $(jq -r '.missing | join(",")' <<<"$missing") == "$hash2" ]] || fail "only the second hash should be missing: $missing"
 
 dir_id=$(new_id)
 call POST "$lib/directories" 201 "{\"id\":\"$dir_id\",\"parent_id\":\"$root_id\",\"name\":\"Smoke\"}" "$access" > /dev/null
@@ -70,9 +108,28 @@ v1=$(new_id)
 call POST "$lib/files" 201 "{\"id\":\"$file_id\",\"parent_id\":\"$dir_id\",\"name\":\"hello.txt\",\"version\":{\"id\":\"$v1\",\"size\":3,\"content_hash\":\"$hash1\",\"mtime\":\"$now\"}}" "$access" > /dev/null
 
 v2=$(new_id)
-ver=$(call POST "$lib/files/$file_id/versions" 201 "{\"id\":\"$v2\",\"size\":3,\"content_hash\":\"$hash2\",\"mtime\":\"$now\",\"parent_version_ids\":[\"$v1\"]}" "$access")
+v2_body="{\"id\":\"$v2\",\"size\":3,\"content_hash\":\"$hash2\",\"mtime\":\"$now\",\"parent_version_ids\":[\"$v1\"]}"
+err=$(call POST "$lib/files/$file_id/versions" 409 "$v2_body" "$access")
+[[ $(jq -r .code <<<"$err") == content_missing ]] || fail "a version needs its content uploaded first: $err"
+upload "$WORK/two" 201 > /dev/null
+ver=$(call POST "$lib/files/$file_id/versions" 201 "$v2_body" "$access")
 [[ $(jq -r '.file.heads | length' <<<"$ver") == 1 ]] || fail "new version should replace its parent as the only head: $ver"
 [[ $(jq -r .seq <<<"$ver") == 3 ]] || fail "expected the third event in the library: $ver"
+
+download "/files/$file_id/content" 200 "$WORK/got"
+[[ $(cat "$WORK/got") == two ]] || fail "file content: got $(cat "$WORK/got"), want two"
+download "/files/$file_id/versions/$v1/content" 200 "$WORK/got"
+[[ $(cat "$WORK/got") == one ]] || fail "first version's content: got $(cat "$WORK/got"), want one"
+download "/files/$file_id/content" 206 "$WORK/got" -H 'Range: bytes=1-'
+[[ $(cat "$WORK/got") == wo ]] || fail "ranged download: got $(cat "$WORK/got"), want wo"
+
+big_id=$(new_id)
+call POST "$lib/files" 201 "{\"id\":\"$big_id\",\"parent_id\":\"$dir_id\",\"name\":\"big.bin\",\"version\":{\"id\":\"$(new_id)\",\"size\":$((20 << 20)),\"content_hash\":\"$hash_big\",\"mtime\":\"$now\"}}" "$access" > /dev/null
+download "/files/$big_id/content" 200 "$WORK/got"
+[[ $(sha "$WORK/got") == "$hash_big" ]] || fail "20 MiB download doesn't match the upload"
+
+libs=$(call GET /libraries 200 "" "$access")
+[[ $(jq -r '.libraries[0].bytes_used' <<<"$libs") == $((6 + (20 << 20))) ]] || fail "bytes_used should count each content once: $libs"
 
 plan=$(call POST "$lib/sync/plan" 200 "{\"cursor_seq\":0,\"root_hash\":\"$empty_hash\"}" "$access")
 [[ $(jq -r .mode <<<"$plan") == events ]] || fail "fresh client should replay events: $plan"
@@ -80,13 +137,13 @@ root_hash=$(jq -r .root_hash <<<"$plan")
 [[ $root_hash != "$empty_hash" ]] || fail "root hash didn't change after writes"
 
 events=$(call GET "$lib/sync/events?after=0" 200 "" "$access")
-[[ $(jq -r '[.events[].type] | join(",")' <<<"$events") == "dir_created,file_created,version_created" ]] \
+[[ $(jq -r '[.events[].type] | join(",")' <<<"$events") == "dir_created,file_created,version_created,file_created" ]] \
   || fail "unexpected event log: $events"
 
 tree=$(call POST "$lib/sync/tree" 200 "{\"directories\":[{\"id\":\"$root_id\"}]}" "$access")
 [[ $(jq -r '.directories[0].hash' <<<"$tree") == "$root_hash" ]] || fail "tree root hash differs from plan: $tree"
 
-plan=$(call POST "$lib/sync/plan" 200 "{\"cursor_seq\":3,\"root_hash\":\"$root_hash\"}" "$access")
+plan=$(call POST "$lib/sync/plan" 200 "{\"cursor_seq\":4,\"root_hash\":\"$root_hash\"}" "$access")
 [[ $(jq -r .mode <<<"$plan") == up_to_date ]] || fail "caught-up client should be up to date: $plan"
 
 echo "smoke test passed against $BASE"

@@ -16,5 +16,7 @@ type Library struct {
 	HeadSeq         int64
 	MinRetainedSeq  int64
 	RootHash        string
+	BytesUsed       int64
+	QuotaBytes      int64 // 0 = unlimited
 	CreatedAt       time.Time
 }

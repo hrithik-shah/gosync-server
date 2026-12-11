@@ -15,12 +15,40 @@ import (
 //     recompute (PROTOCOL.md §5), and every live item's parent is live;
 //   - every file's heads are exactly its DAG's sinks (versions nothing
 //     was derived from), and there is at least one (PROTOCOL.md §2.1);
-//   - stored events are numbered without gaps up to event_seq (§3.1).
+//   - stored events are numbered without gaps up to event_seq (§3.1);
+//   - bytes_used is the total size of the library's distinct content,
+//     and every version's content is still held by its library (§10).
 func CheckInvariants(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
 	t.Helper()
 	checkMerkle(t, db, libraryID)
 	checkHeads(t, db, libraryID)
 	checkEventSeqs(t, db, libraryID)
+	checkContent(t, db, libraryID)
+}
+
+func checkContent(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
+	t.Helper()
+	var r struct {
+		BytesUsed int64
+		Held      int64
+	}
+	must(t, db.Raw(`
+		SELECT l.bytes_used,
+		       (SELECT coalesce(sum(b.size), 0) FROM library_blobs lb JOIN blobs b ON b.hash = lb.hash WHERE lb.library_id = l.id) AS held
+		FROM libraries l WHERE l.id = ?`, libraryID).Scan(&r).Error)
+	if r.BytesUsed != r.Held {
+		t.Errorf("bytes_used = %d, but the library holds %d bytes of distinct content", r.BytesUsed, r.Held)
+	}
+	var orphaned []uuid.UUID
+	must(t, db.Raw(`
+		SELECT vc.version_id FROM version_chunks vc
+		JOIN file_versions v ON v.id = vc.version_id JOIN files f ON f.id = v.file_id
+		WHERE f.library_id = ? AND NOT EXISTS (
+			SELECT 1 FROM library_blobs lb WHERE lb.library_id = f.library_id AND lb.hash = vc.chunk_hash)`, libraryID).
+		Scan(&orphaned).Error)
+	if len(orphaned) > 0 {
+		t.Errorf("versions %v use content their library no longer holds", orphaned)
+	}
 }
 
 type node struct {

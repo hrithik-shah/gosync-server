@@ -5,6 +5,12 @@ name: gosync
 #
 #   docker compose up -d --build --wait    # postgres, migrations, server
 #   docker compose up -d --wait postgres   # just the database, for local dev and tests
+#
+# Content is stored in the blob_data volume by default. For S3 storage, set
+# STORAGE_BACKEND=s3 and the S3_* values, and either point them at your own
+# S3-compatible store or run the bundled single-node Garage:
+#
+#   docker compose --profile garage up -d --build --wait
 
 x-app-env: &app-env
   APP_ENV: ${APP_ENV:-development}
@@ -17,6 +23,20 @@ x-app-env: &app-env
   EVENT_RETENTION_COUNT: ${EVENT_RETENTION_COUNT:-10000}
   EVENT_RETENTION_AGE: ${EVENT_RETENTION_AGE:-30d}
   EVENT_PRUNE_INTERVAL: ${EVENT_PRUNE_INTERVAL:-1h}
+  # Content storage (PROTOCOL.md §10). In the container, local storage is
+  # always the blob_data volume, whatever STORAGE_DIR says for local runs.
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+  STORAGE_DIR: /data/blobs
+  S3_ENDPOINT: ${S3_ENDPOINT:-}
+  S3_REGION: ${S3_REGION:-}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+  S3_PREFIX: ${S3_PREFIX:-}
+  MAX_FILE_SIZE: ${MAX_FILE_SIZE:-10GiB}
+  LIBRARY_QUOTA: ${LIBRARY_QUOTA:-0}
+  BLOB_GC_GRACE: ${BLOB_GC_GRACE:-24h}
+  BLOB_GC_INTERVAL: ${BLOB_GC_INTERVAL:-1h}
   # Container-to-container: the server reaches Postgres by service name on
   # its internal port, whatever POSTGRES_HOST/PORT say for local runs.
   POSTGRES_HOST: postgres
@@ -64,9 +84,49 @@ services:
     environment: *app-env
     ports:
       - "${APP_PORT:-8080}:${APP_PORT:-8080}"
+    volumes:
+      - blob_data:/data/blobs
     depends_on:
       migrate:
         condition: service_completed_successfully
+      # Only with --profile garage.
+      garage-init:
+        condition: service_completed_successfully
+        required: false
+
+  # S3-compatible content storage, with --profile garage. Its ports stay
+  # inside the compose network.
+  garage:
+    image: dxflrs/garage:v2.1.0
+    profiles: [garage]
+    restart: unless-stopped
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:-}
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN:-}
+    volumes:
+      - ./deploy/garage/garage.toml:/etc/garage.toml:ro
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+
+  # Creates Garage's layout, key and bucket from .env, then exits.
+  garage-init:
+    image: alpine:3.22
+    profiles: [garage]
+    entrypoint: ["/bin/sh", "/garage-init.sh"]
+    environment:
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+    volumes:
+      - ./deploy/garage/init.sh:/garage-init.sh:ro
+    depends_on:
+      garage:
+        condition: service_started
+    restart: "no"
 
 volumes:
   postgres_data:
+  blob_data:
+  garage_meta:
+  garage_data:

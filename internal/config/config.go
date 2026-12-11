@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -31,6 +32,20 @@ type Config struct {
 	eventRetentionAge   time.Duration
 	eventPruneInterval  time.Duration
 
+	storageBackend    string // local or s3
+	storageDir        string
+	s3Endpoint        string // URL; the scheme picks TLS
+	s3Region          string
+	s3Bucket          string
+	s3AccessKeyID     string
+	s3SecretAccessKey string
+	s3Prefix          string
+
+	maxFileSize    int64
+	libraryQuota   int64 // 0 = unlimited
+	blobGCGrace    time.Duration
+	blobGCInterval time.Duration
+
 	postgresHost     string
 	postgresPort     string
 	postgresUser     string
@@ -53,6 +68,20 @@ func (c Config) JWTSecret() string                  { return c.jwtSecret }
 func (c Config) EventRetentionCount() int64        { return c.eventRetentionCount }
 func (c Config) EventRetentionAge() time.Duration  { return c.eventRetentionAge }
 func (c Config) EventPruneInterval() time.Duration { return c.eventPruneInterval }
+
+func (c Config) StorageBackend() string    { return c.storageBackend }
+func (c Config) StorageDir() string        { return c.storageDir }
+func (c Config) S3Endpoint() string        { return c.s3Endpoint }
+func (c Config) S3Region() string          { return c.s3Region }
+func (c Config) S3Bucket() string          { return c.s3Bucket }
+func (c Config) S3AccessKeyID() string     { return c.s3AccessKeyID }
+func (c Config) S3SecretAccessKey() string { return c.s3SecretAccessKey }
+func (c Config) S3Prefix() string          { return c.s3Prefix }
+
+func (c Config) MaxFileSize() int64            { return c.maxFileSize }
+func (c Config) LibraryQuota() int64           { return c.libraryQuota }
+func (c Config) BlobGCGrace() time.Duration    { return c.blobGCGrace }
+func (c Config) BlobGCInterval() time.Duration { return c.blobGCInterval }
 
 func (c Config) PostgresHost() string     { return c.postgresHost }
 func (c Config) PostgresPort() string     { return c.postgresPort }
@@ -129,6 +158,39 @@ func Load() error {
 		return err
 	}
 
+	size := func(key string, dst *int64) error {
+		v := os.Getenv(key)
+		if v == "" {
+			return nil
+		}
+		n, err := ParseSize(v)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		*dst = n
+		return nil
+	}
+	str("STORAGE_BACKEND", &cfg.storageBackend)
+	str("STORAGE_DIR", &cfg.storageDir)
+	str("S3_ENDPOINT", &cfg.s3Endpoint)
+	str("S3_REGION", &cfg.s3Region)
+	str("S3_BUCKET", &cfg.s3Bucket)
+	str("S3_ACCESS_KEY_ID", &cfg.s3AccessKeyID)
+	str("S3_SECRET_ACCESS_KEY", &cfg.s3SecretAccessKey)
+	str("S3_PREFIX", &cfg.s3Prefix)
+	if err := size("MAX_FILE_SIZE", &cfg.maxFileSize); err != nil {
+		return err
+	}
+	if err := size("LIBRARY_QUOTA", &cfg.libraryQuota); err != nil {
+		return err
+	}
+	if err := dur("BLOB_GC_GRACE", &cfg.blobGCGrace); err != nil {
+		return err
+	}
+	if err := dur("BLOB_GC_INTERVAL", &cfg.blobGCInterval); err != nil {
+		return err
+	}
+
 	str("POSTGRES_HOST", &cfg.postgresHost)
 	str("POSTGRES_PORT", &cfg.postgresPort)
 	str("POSTGRES_USER", &cfg.postgresUser)
@@ -167,7 +229,62 @@ func (c Config) ValidateForServer() error {
 	if c.eventRetentionCount < 1 || c.eventRetentionAge <= 0 || c.eventPruneInterval <= 0 {
 		return errors.New("EVENT_RETENTION_COUNT, EVENT_RETENTION_AGE and EVENT_PRUNE_INTERVAL must be positive")
 	}
+	switch c.storageBackend {
+	case "local":
+		if c.storageDir == "" {
+			return errors.New("STORAGE_DIR must be set when STORAGE_BACKEND=local")
+		}
+	case "s3":
+		if c.s3Endpoint == "" || c.s3Bucket == "" || c.s3AccessKeyID == "" || c.s3SecretAccessKey == "" {
+			return errors.New("S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must be set when STORAGE_BACKEND=s3")
+		}
+		if u, err := url.Parse(c.s3Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("S3_ENDPOINT must be an http:// or https:// URL, got %q", c.s3Endpoint)
+		}
+	default:
+		return fmt.Errorf("STORAGE_BACKEND must be local or s3, got %q", c.storageBackend)
+	}
+	if c.maxFileSize <= 0 || c.libraryQuota < 0 {
+		return errors.New("MAX_FILE_SIZE must be positive and LIBRARY_QUOTA must not be negative")
+	}
+	if c.blobGCGrace <= 0 || c.blobGCInterval <= 0 {
+		return errors.New("BLOB_GC_GRACE and BLOB_GC_INTERVAL must be positive")
+	}
 	return nil
+}
+
+// ParseSize parses a byte count: a plain integer, or a number with a unit.
+// KB, MB, GB and TB are powers of 1000; KiB, MiB, GiB and TiB powers of
+// 1024. Units are case-insensitive.
+func ParseSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	i := strings.IndexFunc(s, func(r rune) bool { return (r < '0' || r > '9') && r != '.' })
+	num, unit := s, ""
+	if i >= 0 {
+		num, unit = strings.TrimSpace(s[:i]), strings.TrimSpace(s[i:])
+	}
+	mult, ok := sizeUnits[strings.ToLower(unit)]
+	if !ok {
+		return 0, fmt.Errorf("unknown size unit %q", unit)
+	}
+	if !strings.Contains(num, ".") {
+		n, err := strconv.ParseInt(num, 10, 64)
+		if err != nil || n < 0 || (n > 0 && mult > math.MaxInt64/n) {
+			return 0, fmt.Errorf("invalid size %q", s)
+		}
+		return n * mult, nil
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil || f < 0 || f*float64(mult) >= math.MaxInt64 {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	return int64(f * float64(mult)), nil
+}
+
+var sizeUnits = map[string]int64{
+	"": 1, "b": 1,
+	"kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
+	"kib": 1 << 10, "mib": 1 << 20, "gib": 1 << 30, "tib": 1 << 40,
 }
 
 // ParseLogLevel parses LOG_LEVEL (debug, info, warn or error).

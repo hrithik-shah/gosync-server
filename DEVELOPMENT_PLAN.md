@@ -16,7 +16,7 @@ Clients (Phase 5) are built against the protocol that Phases 1–4 define.
 
 ## Where the code is today
 
-Phases 0 and 1 are complete (see each phase's "Outcome"). The server implements every endpoint in `api/openapi.yaml`: auth, devices, libraries, directories, files, the version DAG, the event log, Merkle trees and the sync endpoints, including the Server-Sent Events watch stream. Integration tests check every request and response against the contract, and a reference client in `internal/testclient` proves that clients converge. Content is still metadata only: `internal/storage/garage.go` is a stub for Phase 2.
+Phases 0, 1 and 2 are complete (see each phase's "Outcome"). The server implements every endpoint in `api/openapi.yaml`: auth, devices, libraries, directories, files, the version DAG, the event log, Merkle trees, the sync endpoints including the Server-Sent Events watch stream, and file content: uploads, deduplicated storage on local disk or S3, ranged downloads and garbage collection. Integration tests check every request and response against the contract, and a reference client in `internal/testclient` proves that clients converge and that every head's content downloads intact.
 
 ---
 
@@ -192,6 +192,30 @@ Tests:
 
 **Done when:** a file uploads, downloads byte-identically, deduplicates, survives an interrupted upload, and orphaned blobs are collected.
 
+### Outcome (done)
+
+Built to `api/openapi.yaml` (1.0.0-phase2) and `api/PROTOCOL.md` §10; `00003_phase2_content.sql` adds `blobs`, `library_blobs`, `version_chunks` and `libraries.bytes_used`. Where the build differs from the plan above, or settles something it left open:
+
+- **Upload first, then create the version.** Clients ask which hashes the library lacks (`POST /blobs/missing`), upload those (`PUT /blobs/{hash}`), then create the version as in Phase 1. A version whose content isn't in the library gets 409 `content_missing`. So there are no pending versions, no commit endpoint and nothing half-made to collect, and the Phase 1 write path is unchanged. The one break from Phase 1 is that versions now need their content.
+- **Stored once, granted per library.** `blobs` holds each content once across the server; `library_blobs` records which libraries have uploaded it. A library gets a hash only by uploading the bytes itself, so knowing another library's hash reveals and grants nothing. A repeat upload to the same library returns 200 without reading the body.
+- **Every upload writes a fresh object key** (`sha256/<hh>/<hash>/<uuid>`), and the database row decides which copy is kept. Two uploads of the same new content never write to one key, and a losing or failed upload deletes only its own object.
+- **No reference counts.** Garbage collection asks the database directly: a library's upload is dropped once it is past `BLOB_GC_GRACE` (24h) and no version in that library uses it; stored content is deleted once no library holds it. Each library's pass runs under its row lock, the same lock as uploads and version creation, so content can't be collected between "the library has it" and "a version uses it". Without that lock the race test loses live content in every run.
+- **Quota is per library** (`LIBRARY_QUOTA`, default unlimited), not per user: it counts each distinct content once, however many versions use it. Per-user totals can come with library management in 5.2.
+- **Downloads** use `http.ServeContent` over the version's chunk list: single and multiple ranges, `If-None-Match`/`If-Range` on the content hash as ETag, 416 as a JSON error. Content is always sent as `application/octet-stream` with `nosniff`, a sandboxing CSP and `Content-Disposition: attachment`, so stored files can't run as pages on the API's origin. `/files/{id}/content` answers 409 `file_conflict` with the heads when there are several; version content is cached as immutable. Deleted files stay downloadable until they are purged.
+- **Long transfers.** The upload route raises the 1 MiB JSON body limit to `MAX_FILE_SIZE` (10 GiB). Uploads, downloads and the watch stream move their read and write deadlines forward while data flows, and fail after 60 s without progress, so the server's fixed timeouts don't cut off large files.
+- **Storage backends:** `local` (temp file, then rename) and `s3` (minio-go, multipart above 16 MiB). Both pass one conformance suite, which also runs against an in-process fake S3 and, when `GOSYNC_TEST_S3_*` is set, a real one; it passed against Garage v2.1.0.
+- **Not done:** presigned uploads straight to S3, and resumable uploads. Every upload goes through the server, verified as it streams; an interrupted upload is simply retried. Both fit best with Phase 4's small chunks.
+
+Docker: content goes in a `blob_data` volume by default. `docker compose --profile garage` adds a single-node Garage, plus a `garage-init` step that creates the layout, key and bucket from `.env` through Garage's admin API and is safe to re-run. CI runs the Docker smoke test once with each storage.
+
+Tests:
+
+- **Integration:** uploads (repeat, wrong bytes, bad hash, missing `Content-Length`, empty content), size limit and quota, `content_missing` and size mismatches, per-library access and cross-library dedup, every download path, readers' access, garbage collection, an upload cut off mid-body (no object left behind), and slow uploads, downloads and watch streams outliving the server's read timeout.
+- **Invariants** now also check that `bytes_used` equals the library's distinct content and that every version's content is still held.
+- **Concurrency:** uploads, version creation and garbage collection with no grace period run together; every version keeps readable content, and the stored objects end up exactly the ones versions use. Running it found a deadlock between uploads and library writes (lock order), now fixed: uploads lock the library row first, like every other library write.
+- **Convergence:** the reference client uploads before creating versions, and every client downloads every head's content and checks its hash.
+- **The tests catch real bugs.** Planted bugs that each of these caught: a version using another library's content, collection ignoring versions that use content, an upload skipping the hash check, collection without the library lock, and uploads without deadline extension.
+
 ---
 
 ## Phase 3 — Web UI
@@ -211,7 +235,7 @@ Tests:
 ## Phase 4 — Content-defined chunking
 
 - **Algorithm:** FastCDC (`github.com/jotfs/fastcdc-go` or `restic/chunker`). Target about 1 MiB chunks (min 256 KiB, max 4 MiB). Specify the parameters in the protocol so every client cuts identical boundaries.
-- **Upload:** the client sends the version manifest (an ordered list of chunk hashes), the server replies with the missing chunks, the client uploads only those, then commits. Phase 2's flow is unchanged except that there are many chunks instead of one.
+- **Upload:** the client asks which of the file's chunks the library lacks (`POST /blobs/missing`), uploads only those, then creates the version with its ordered chunk list. That is Phase 2's flow with many chunks instead of one; the contract change is a `chunks` list in `NewVersion`.
 - **Small chunks:** optionally bundle small chunks into pack objects to cut S3 request overhead. Measure before building this.
 - **Migration:** existing single-chunk versions stay valid. Re-chunking is optional and lazy, done on the next edit.
 - **Garbage collection:** the reference count moves from blobs to chunks.

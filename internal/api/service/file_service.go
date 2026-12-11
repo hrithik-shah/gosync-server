@@ -72,6 +72,9 @@ func (s *FileService) Create(ctx context.Context, libraryID, deviceID uuid.UUID,
 		if err != nil {
 			return apperror.BadRequest("invalid content_hash").WithDetail("field", "version.content_hash")
 		}
+		if err := w.requireContent(in.Version, "version.size"); err != nil {
+			return err
+		}
 		seq := w.nextSeq()
 		file := models.File{
 			ID:         in.ID,
@@ -359,6 +362,9 @@ func (s *FileService) CreateVersion(ctx context.Context, libraryID, deviceID, fi
 			return apperror.InvalidParent("parent_version_ids must all be versions of this file").
 				WithDetail("field", "parent_version_ids")
 		}
+		if err := w.requireContent(in.NewVersionInput, "size"); err != nil {
+			return err
+		}
 
 		seq := w.nextSeq()
 		version, err := w.insertVersion(fileID, in.NewVersionInput, parents, seq)
@@ -397,6 +403,27 @@ func (s *FileService) CreateVersion(ctx context.Context, libraryID, deviceID, fi
 	return out, created, err
 }
 
+// requireContent checks that the library has uploaded the version's
+// content and that its size matches (PROTOCOL.md §10.1). It runs under
+// the library lock, which garbage collection also takes, so the content
+// can't be collected between this check and the version's insert.
+func (w *libraryTx) requireContent(in dto.NewVersionInput, sizeField string) error {
+	var sizes []int64
+	if err := w.tx.Raw(`
+		SELECT b.size FROM library_blobs lb JOIN blobs b ON b.hash = lb.hash
+		WHERE lb.library_id = ? AND lb.hash = ?`, w.libraryID, in.ContentHash).Scan(&sizes).Error; err != nil {
+		return err
+	}
+	if len(sizes) == 0 {
+		return apperror.ContentMissing([]string{in.ContentHash})
+	}
+	if sizes[0] != in.Size {
+		return apperror.BadRequest("size doesn't match the uploaded content's size").
+			WithDetail("field", sizeField).WithDetail("rule", "content_size")
+	}
+	return nil
+}
+
 func (w *libraryTx) insertVersion(fileID uuid.UUID, in dto.NewVersionInput, parents []uuid.UUID, seq int64) (dto.Version, error) {
 	v := models.FileVersion{
 		ID:          in.ID,
@@ -415,6 +442,10 @@ func (w *libraryTx) insertVersion(fileID uuid.UUID, in dto.NewVersionInput, pare
 		if err := w.tx.Create(&models.FileVersionParent{VersionID: in.ID, ParentID: p}).Error; err != nil {
 			return dto.Version{}, err
 		}
+	}
+	// Phase 2 manifests have one chunk: the whole file (PROTOCOL.md §10).
+	if err := w.tx.Create(&models.VersionChunk{VersionID: in.ID, Idx: 0, ChunkHash: in.ContentHash, Start: 0, Size: in.Size}).Error; err != nil {
+		return dto.Version{}, err
 	}
 	if parents == nil {
 		parents = []uuid.UUID{}

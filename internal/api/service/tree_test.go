@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"gosync/internal/api/dto"
 	"gosync/internal/api/service"
 	"gosync/internal/models"
+	"gosync/internal/storage"
 	"gosync/internal/testutil"
 )
 
@@ -28,6 +30,7 @@ type tree struct {
 	dirs    *service.DirectoryService
 	files   *service.FileService
 	sync    *service.SyncService
+	blobs   *service.BlobService
 	library uuid.UUID
 	root    uuid.UUID
 	device  uuid.UUID
@@ -44,6 +47,7 @@ func newTree(t *testing.T) *tree {
 		dirs:    service.NewDirectoryService(s.db, broker),
 		files:   service.NewFileService(s.db, broker),
 		sync:    service.NewSyncService(s.db, broker),
+		blobs:   service.NewBlobService(s.db, mustLocal(t), 64<<20, 0),
 		library: reg.DefaultLibraryID,
 		device:  uuid.New(),
 	}
@@ -58,9 +62,15 @@ func newTree(t *testing.T) *tree {
 	return tr
 }
 
-func version(content string) dto.NewVersionInput {
+// version uploads content to the library and returns a new version of
+// it. Safe from goroutines: failures are reported with Errorf.
+func (tr *tree) version(content string) dto.NewVersionInput {
 	h := sha256.Sum256([]byte(content))
-	return dto.NewVersionInput{ID: uuid.New(), Size: int64(len(content)), ContentHash: hex.EncodeToString(h[:]), Mtime: time.Now()}
+	hash := hex.EncodeToString(h[:])
+	if _, _, err := tr.blobs.Upload(context.Background(), tr.library, hash, int64(len(content)), strings.NewReader(content)); err != nil {
+		tr.t.Errorf("uploading content: %v", err)
+	}
+	return dto.NewVersionInput{ID: uuid.New(), Size: int64(len(content)), ContentHash: hash, Mtime: time.Now()}
 }
 
 // clientError reports whether err is a 4xx the API would return for a
@@ -104,7 +114,7 @@ func TestRandomOperationsKeepInvariants(t *testing.T) {
 				case r < 30:
 					op = "create file"
 					id := uuid.New()
-					_, _, err = tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: id, ParentID: pick(dirIDs), Name: name() + ".txt", Version: version(fmt.Sprint(step))})
+					_, _, err = tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: id, ParentID: pick(dirIDs), Name: name() + ".txt", Version: tr.version(fmt.Sprint(step))})
 					if err == nil {
 						fileIDs = append(fileIDs, id)
 					}
@@ -124,7 +134,7 @@ func TestRandomOperationsKeepInvariants(t *testing.T) {
 						if len(parents) == 0 {
 							parents = []uuid.UUID{page.Versions[rng.IntN(len(page.Versions))].ID}
 						}
-						_, _, err = tr.files.CreateVersion(ctx, tr.library, tr.device, f, dto.CreateVersionInput{NewVersionInput: version(fmt.Sprint(step)), ParentVersionIDs: parents})
+						_, _, err = tr.files.CreateVersion(ctx, tr.library, tr.device, f, dto.CreateVersionInput{NewVersionInput: tr.version(fmt.Sprint(step)), ParentVersionIDs: parents})
 					}
 				case r < 60:
 					op = "rename"
@@ -199,7 +209,7 @@ func TestConcurrentVersions(t *testing.T) {
 	ctx := context.Background()
 
 	f := uuid.New()
-	created, _, err := tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: f, ParentID: tr.root, Name: "shared.txt", Version: version("base")})
+	created, _, err := tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: f, ParentID: tr.root, Name: "shared.txt", Version: tr.version("base")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +224,7 @@ func TestConcurrentVersions(t *testing.T) {
 			defer wg.Done()
 			<-start
 			_, _, err := tr.files.CreateVersion(ctx, tr.library, tr.device, f,
-				dto.CreateVersionInput{NewVersionInput: version(fmt.Sprint("edit ", i)), ParentVersionIDs: []uuid.UUID{base}})
+				dto.CreateVersionInput{NewVersionInput: tr.version(fmt.Sprint("edit ", i)), ParentVersionIDs: []uuid.UUID{base}})
 			if err != nil {
 				t.Errorf("edit %d: %v", i, err)
 			}
@@ -258,7 +268,7 @@ func TestConcurrentStructureChanges(t *testing.T) {
 				return
 			}
 			for i := range each {
-				if _, _, err := tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: uuid.New(), ParentID: dir, Name: fmt.Sprint(i), Version: version(fmt.Sprint(w, i))}); err != nil {
+				if _, _, err := tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: uuid.New(), ParentID: dir, Name: fmt.Sprint(i), Version: tr.version(fmt.Sprint(w, i))}); err != nil {
 					t.Errorf("create: %v", err)
 				}
 			}
@@ -310,7 +320,7 @@ func TestRestoreAfterPartialRestore(t *testing.T) {
 	}
 	a := mkdir(tr.root, "a")
 	b := mkdir(a, "b")
-	if _, _, err := tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: uuid.New(), ParentID: b, Name: "f", Version: version("f")}); err != nil {
+	if _, _, err := tr.files.Create(ctx, tr.library, tr.device, dto.CreateFileInput{ID: uuid.New(), ParentID: b, Name: "f", Version: tr.version("f")}); err != nil {
 		t.Fatal(err)
 	}
 	mkdir(a, "sibling")
@@ -338,4 +348,13 @@ func TestRestoreAfterPartialRestore(t *testing.T) {
 		t.Errorf("a's children after restore = %+v, %v", page.Entries, err)
 	}
 	testutil.CheckInvariants(t, tr.s.db, tr.library)
+}
+
+func mustLocal(t *testing.T) storage.Storage {
+	t.Helper()
+	st, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
 }

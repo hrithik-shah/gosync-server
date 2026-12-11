@@ -14,6 +14,8 @@ type LibraryInfo struct {
 	HeadSeq         int64     `json:"head_seq"`
 	MinRetainedSeq  int64     `json:"min_retained_seq"`
 	RootHash        string    `json:"root_hash"`
+	BytesUsed       int64     `json:"bytes_used"`
+	QuotaBytes      int64     `json:"quota_bytes"`
 	CreatedAt       time.Time `json:"created_at"`
 }
 
@@ -30,6 +32,8 @@ func FromLibrary(l dto.Library) LibraryInfo {
 		HeadSeq:         l.HeadSeq,
 		MinRetainedSeq:  l.MinRetainedSeq,
 		RootHash:        l.RootHash,
+		BytesUsed:       l.BytesUsed,
+		QuotaBytes:      l.QuotaBytes,
 		CreatedAt:       l.CreatedAt,
 	}
 }

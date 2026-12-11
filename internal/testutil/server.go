@@ -14,27 +14,52 @@ import (
 	"gosync/internal/api/payload"
 	"gosync/internal/api/router"
 	"gosync/internal/api/service"
+	"gosync/internal/storage"
 )
 
 // JWTSecret signs access tokens in test servers.
 const JWTSecret = "test-server-secret-at-least-32-bytes-long"
 
-// Server is a full API server on a fresh database.
+// Server is a full API server on a fresh database, storing content in a
+// temporary directory.
 type Server struct {
-	DB   *gorm.DB
-	URL  string
-	API  *APIClient
-	Sync *service.SyncService
+	DB         *gorm.DB
+	URL        string
+	API        *APIClient
+	Sync       *service.SyncService
+	Blobs      *service.BlobService
+	StorageDir string
+}
+
+// WithLimits sets the server's largest upload and library quota (0 =
+// unlimited).
+func WithLimits(maxFileSize, quota int64) func(*router.Deps) {
+	return func(d *router.Deps) {
+		d.Blobs = d.Blobs.WithLimits(maxFileSize, quota)
+		d.Libraries = service.NewLibraryService(d.DB, quota)
+	}
 }
 
 // NewServer starts the real router, wired as cmd/server wires it, on a
 // new database. opts can adjust the dependencies first.
 func NewServer(t *testing.T, opts ...func(*router.Deps)) *Server {
 	t.Helper()
+	return NewServerWithReadTimeout(t, 0, opts...)
+}
+
+// NewServerWithReadTimeout is NewServer with the http.Server's
+// ReadTimeout set, as cmd/server sets it, for tests of long requests.
+func NewServerWithReadTimeout(t *testing.T, readTimeout time.Duration, opts ...func(*router.Deps)) *Server {
+	t.Helper()
 	db := NewDB(t)
 	broker := service.NewBroker()
-	libraries := service.NewLibraryService(db)
+	libraries := service.NewLibraryService(db, 0)
 	syncSvc := service.NewSyncService(db, broker)
+	dir := t.TempDir()
+	store, err := storage.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	deps := router.Deps{
 		DB: db,
 		Auth: service.NewAuthService(db, service.AuthConfig{
@@ -48,6 +73,7 @@ func NewServer(t *testing.T, opts ...func(*router.Deps)) *Server {
 		Directories:            service.NewDirectoryService(db, broker),
 		Files:                  service.NewFileService(db, broker),
 		Sync:                   syncSvc,
+		Blobs:                  service.NewBlobService(db, store, 64<<20, 0),
 		JWTSecret:              JWTSecret,
 		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
 		AuthRateLimitBurst:     1000,
@@ -56,11 +82,13 @@ func NewServer(t *testing.T, opts ...func(*router.Deps)) *Server {
 	for _, o := range opts {
 		o(&deps)
 	}
-	srv := httptest.NewServer(router.New(deps))
+	srv := httptest.NewUnstartedServer(router.New(deps))
+	srv.Config.ReadTimeout = readTimeout
+	srv.Start()
 	// Watch streams outlive requests; end them before the server closes.
 	t.Cleanup(srv.Close)
 	t.Cleanup(broker.Close)
-	return &Server{DB: db, URL: srv.URL, API: NewAPIClient(t, srv.URL), Sync: syncSvc}
+	return &Server{DB: db, URL: srv.URL, API: NewAPIClient(t, srv.URL), Sync: syncSvc, Blobs: deps.Blobs, StorageDir: dir}
 }
 
 // User is a registered, logged-in test user.

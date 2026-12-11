@@ -72,6 +72,7 @@ type Deps struct {
 	Directories *service.DirectoryService
 	Files       *service.FileService
 	Sync        *service.SyncService
+	Blobs       *service.BlobService // file content; also checked by /ready
 
 	JWTSecret string
 	Logger    *slog.Logger
@@ -110,7 +111,7 @@ func New(d Deps) http.Handler {
 	r.Router.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})
-	r.Get("/ready", readyHandler(d.DB))
+	r.Get("/ready", readyHandler(d.DB, d.Blobs))
 	r.Router.Get("/openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
 		_, _ = w.Write(api.OpenAPI)
@@ -127,8 +128,9 @@ func New(d Deps) http.Handler {
 		directory: controller.NewDirectoryController(d.Directories),
 		file:      controller.NewFileController(d.Files),
 		sync:      controller.NewSyncController(d.Sync, d.WatchPing),
+		content:   controller.NewContentController(d.Blobs),
 	}
-	metaCtrl := controller.NewMetaController()
+	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize())
 
 	r.Route("/api/v1", func(api *AppRouter) {
 		api.Use(middleware.LimitBody(config.MaxRequestBodyBytes))
@@ -146,7 +148,8 @@ func New(d Deps) http.Handler {
 				LibraryRoutes(s, libraryCtrls,
 					middleware.RequireLibraryAccess(d.Libraries),
 					middleware.RequireLibraryRole(middleware.RoleWriter),
-					middleware.RequireDevice(d.Devices))
+					middleware.RequireDevice(d.Devices),
+					middleware.RaiseBodyLimit(d.Blobs.MaxFileSize()))
 			})
 		})
 	})
@@ -154,9 +157,9 @@ func New(d Deps) http.Handler {
 	return r
 }
 
-// readyHandler reports whether the server can reach the database, for
-// container orchestration.
-func readyHandler(db *gorm.DB) middleware.HandlerFunc {
+// readyHandler reports whether the server can reach the database and
+// the content storage, for container orchestration.
+func readyHandler(db *gorm.DB, blobs *service.BlobService) middleware.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		sqlDB, err := db.DB()
 		if err == nil {
@@ -164,6 +167,9 @@ func readyHandler(db *gorm.DB) middleware.HandlerFunc {
 		}
 		if err != nil {
 			return apperror.Unavailable("database unavailable", err)
+		}
+		if err := blobs.Ping(r.Context()); err != nil {
+			return apperror.Unavailable("content storage unavailable", err)
 		}
 		_, err = w.Write([]byte("ok"))
 		return err

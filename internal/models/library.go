@@ -13,6 +13,7 @@ type Library struct {
 	Name           string
 	EventSeq       int64 // last seq handed out (the library's head_seq)
 	MinRetainedSeq int64 // oldest seq still stored
+	BytesUsed      int64 // total size of the distinct content in library_blobs
 	CreatedAt      time.Time
 }
 

@@ -241,3 +241,9 @@ type VersionCreatedPayload struct {
 	Heads    []uuid.UUID `json:"heads"`
 	Conflict bool        `json:"conflict"`
 }
+
+// Blob is uploaded content (PROTOCOL.md §10).
+type Blob struct {
+	Hash string `json:"hash"`
+	Size int64  `json:"size"`
+}

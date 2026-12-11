@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,36 @@ func TestLimitBody(t *testing.T) {
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"a"}`)))
 		if rec.Code != http.StatusOK {
 			t.Errorf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestRaiseBodyLimit(t *testing.T) {
+	read := ErrorHandler(func(w http.ResponseWriter, r *http.Request) error {
+		_, err := io.ReadAll(r.Body)
+		return err
+	})
+	body := strings.Repeat("x", 100)
+
+	t.Run("raised cap admits a larger body", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		LimitBody(32)(RaiseBodyLimit(200)(read)).ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Errorf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("raised cap still caps", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		LimitBody(32)(RaiseBodyLimit(50)(read)).ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body)))
+		assertTooLarge(t, rec)
+		var e struct {
+			Details struct {
+				LimitBytes int64 `json:"limit_bytes"`
+			} `json:"details"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &e)
+		if e.Details.LimitBytes != 50 {
+			t.Errorf("limit_bytes = %d, want the raised cap 50", e.Details.LimitBytes)
 		}
 	})
 }

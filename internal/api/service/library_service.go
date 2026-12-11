@@ -13,11 +13,14 @@ import (
 )
 
 type LibraryService struct {
-	db *gorm.DB
+	db    *gorm.DB
+	quota int64
 }
 
-func NewLibraryService(db *gorm.DB) *LibraryService {
-	return &LibraryService{db: db}
+// NewLibraryService reports quota as every library's quota_bytes (0 =
+// unlimited).
+func NewLibraryService(db *gorm.DB, quota int64) *LibraryService {
+	return &LibraryService{db: db, quota: quota}
 }
 
 type libraryRow struct {
@@ -29,11 +32,12 @@ type libraryRow struct {
 	Role            models.Role
 	RootDirectoryID uuid.UUID
 	RootHash        string
+	BytesUsed       int64
 }
 
 // The library's root hash is its root directory's Merkle hash.
 const libraryQuery = `
-SELECT l.id, l.name, l.event_seq, l.min_retained_seq, l.created_at,
+SELECT l.id, l.name, l.event_seq, l.min_retained_seq, l.bytes_used, l.created_at,
        m.role, d.id AS root_directory_id, d.merkle_hash AS root_hash
 FROM libraries l
 JOIN library_members m ON m.library_id = l.id AND m.user_id = @user
@@ -51,7 +55,7 @@ func (s *LibraryService) List(ctx context.Context, userID uuid.UUID) ([]dto.Libr
 
 	out := make([]dto.Library, len(rows))
 	for i, r := range rows {
-		out[i] = r.toDTO()
+		out[i] = r.toDTO(s.quota)
 	}
 	return out, nil
 }
@@ -69,7 +73,7 @@ func (s *LibraryService) Get(ctx context.Context, userID, libraryID uuid.UUID) (
 	if len(rows) == 0 {
 		return dto.Library{}, apperror.NotFound("library not found")
 	}
-	return rows[0].toDTO(), nil
+	return rows[0].toDTO(s.quota), nil
 }
 
 // LibraryRole returns the user's role in the library, or a not-found
@@ -88,7 +92,7 @@ func (s *LibraryService) LibraryRole(ctx context.Context, userID, libraryID uuid
 	return member.Role, nil
 }
 
-func (r libraryRow) toDTO() dto.Library {
+func (r libraryRow) toDTO(quota int64) dto.Library {
 	return dto.Library{
 		ID:              r.ID,
 		Name:            r.Name,
@@ -97,6 +101,8 @@ func (r libraryRow) toDTO() dto.Library {
 		HeadSeq:         r.EventSeq,
 		MinRetainedSeq:  r.MinRetainedSeq,
 		RootHash:        r.RootHash,
+		BytesUsed:       r.BytesUsed,
+		QuotaBytes:      quota,
 		CreatedAt:       r.CreatedAt.UTC(),
 	}
 }

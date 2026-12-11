@@ -60,6 +60,15 @@ func (w *world) converged(clients ...*testclient.Client) {
 		if mode, err := c.Sync(ctx); err != nil || mode != "up_to_date" {
 			w.t.Fatalf("client %d: second sync mode %q, %v; want up_to_date", i, mode, err)
 		}
+		// Every head's content downloads intact.
+		_, files := c.Items()
+		for _, f := range files {
+			for _, v := range c.Heads(f) {
+				if _, err := c.Download(ctx, f, v); err != nil {
+					w.t.Fatalf("client %d: %v", i, err)
+				}
+			}
+		}
 	}
 	testutil.CheckInvariants(w.t, w.srv.DB, uuid.MustParse(w.u.LibraryID))
 }

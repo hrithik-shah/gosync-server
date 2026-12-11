@@ -54,9 +54,11 @@ type Request struct {
 	Method string
 	Path   string
 	// Body is sent as JSON. A string or []byte is sent as is.
-	Body    any
-	Token   string
-	Headers map[string]string
+	Body any
+	// ContentType defaults to application/json when there is a body.
+	ContentType string
+	Token       string
+	Headers     map[string]string
 	// Invalid marks a request that deliberately breaks the contract (to
 	// test the server's rejection), so only the response is checked.
 	Invalid bool
@@ -140,7 +142,11 @@ func (c *APIClient) newRequest(r Request) *http.Request {
 		c.t.Fatalf("building request: %v", err)
 	}
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		ct := r.ContentType
+		if ct == "" {
+			ct = "application/json"
+		}
+		req.Header.Set("Content-Type", ct)
 	}
 	if r.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+r.Token)
