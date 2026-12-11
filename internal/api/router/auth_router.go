@@ -1,19 +1,14 @@
 package router
 
-import (
-	"gosync/internal/api/controller"
-	"gosync/internal/api/middleware"
+import "gosync/internal/api/controller"
 
-	"github.com/go-chi/chi/v5"
-)
+// AuthRoutes registers the auth endpoints. The unauthenticated ones are
+// rate limited per client IP to slow password guessing.
+func AuthRoutes(r *AppRouter, authCtrl *controller.AuthController, requireAuth, rateLimit Middleware) {
+	limited := r.With(rateLimit)
+	limited.Post("/login", authCtrl.Login)
+	limited.Post("/register", authCtrl.Register)
+	// limited.Post("/refresh", authCtrl.Refresh) TODO
 
-func AuthRoutes(r *AppRouter, authCtrl *controller.AuthController) {
-	r.Post("/login", authCtrl.Login)
-	r.Post("/register", authCtrl.Register)
-
-	r.Router.Group(func(sub chi.Router) {
-		sub.Use(middleware.RequireAuth)
-		wrapped := &AppRouter{sub}
-		wrapped.Post("/logout", authCtrl.Logout)
-	})
+	r.With(requireAuth).Post("/logout", authCtrl.Logout)
 }

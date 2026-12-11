@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"gosync/internal/utils/timeutil"
+	"log/slog"
 	"os"
 	"time"
 
@@ -91,6 +93,19 @@ func Load() error {
 		globalCfg.postgresSslmode = v
 	}
 
+	return validate(globalCfg)
+}
+
+// validate rejects configurations the server must not run with.
+func validate(c Config) error {
+	// An empty HMAC key makes access tokens forgeable by anyone.
+	if c.jwtSecret == "" {
+		return errors.New("JWT_SECRET must be set")
+	}
+	if len(c.jwtSecret) < MinJWTSecretBytes {
+		slog.Warn("JWT_SECRET is shorter than recommended; use at least 32 random bytes",
+			"length", len(c.jwtSecret))
+	}
 	return nil
 }
 

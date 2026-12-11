@@ -1,12 +1,67 @@
+// Package apperror defines the errors handlers return. Each one carries
+// the HTTP status, the machine-readable code and the optional details that
+// make up the API's error body (api/PROTOCOL.md §7).
 package apperror
 
-import "net/http"
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
 
-// AppError is any error that knows its own HTTP status code.
+	"github.com/google/uuid"
+)
+
+// Code is the machine-readable error code sent as the "code" field.
+type Code string
+
+// Codes from api/PROTOCOL.md §7. Clients branch on these, so never rename one.
+const (
+	CodeInvalidRequest   Code = "invalid_request"
+	CodeInvalidName      Code = "invalid_name"
+	CodeInvalidParent    Code = "invalid_parent"
+	CodeInvalidTarget    Code = "invalid_target"
+	CodeMissingDeviceID  Code = "missing_device_id"
+	CodeUnauthorized     Code = "unauthorized"
+	CodeForbidden        Code = "forbidden"
+	CodeDeviceRevoked    Code = "device_revoked"
+	CodeDeviceNotOwned   Code = "device_not_owned"
+	CodeNotFound         Code = "not_found"
+	CodeMethodNotAllowed Code = "method_not_allowed"
+	CodeConflict         Code = "conflict"
+	CodeNameConflict     Code = "name_conflict"
+	CodeIDConflict       Code = "id_conflict"
+	CodeEmailTaken       Code = "email_taken"
+	CodeCycle            Code = "cycle"
+	CodeParentDeleted    Code = "parent_deleted"
+	CodeFileDeleted      Code = "file_deleted"
+	CodeCursorExpired    Code = "cursor_expired"
+	CodePrecondition     Code = "precondition_failed"
+	CodePayloadTooLarge  Code = "payload_too_large"
+	CodeRateLimited      Code = "rate_limited"
+	CodeInternal         Code = "internal_error"
+)
+
+// Reasons sent in details.reason on 401 responses, so a client can tell
+// "refresh your token" apart from "log in again".
+const (
+	ReasonMissingToken = "missing_token"
+	ReasonInvalidToken = "invalid_token"
+	ReasonTokenExpired = "token_expired"
+)
+
+// AppError is an error that knows how it should be rendered to the client.
 type AppError struct {
-	Code    int
+	Status  int
+	Code    Code
 	Message string
-	Err     error // wrapped underlying error, optional
+	Details map[string]any
+
+	// RetryAfter, if positive, is sent as the Retry-After header.
+	RetryAfter time.Duration
+
+	// Err is the underlying cause. It is logged, never sent to the client.
+	Err error
 }
 
 func (e *AppError) Error() string {
@@ -20,38 +75,156 @@ func (e *AppError) Unwrap() error {
 	return e.Err
 }
 
-func NotFound(msg string) *AppError {
-	return &AppError{Code: http.StatusNotFound, Message: msg}
+// WithDetail sets one entry in the error's details and returns the error.
+func (e *AppError) WithDetail(key string, value any) *AppError {
+	if e.Details == nil {
+		e.Details = make(map[string]any)
+	}
+	e.Details[key] = value
+	return e
+}
+
+// New builds an AppError. Prefer the named constructors below.
+func New(status int, code Code, msg string) *AppError {
+	return &AppError{Status: status, Code: code, Message: msg}
+}
+
+// ── generic ──────────────────────────────────────────────────────────
+
+func BadRequest(msg string) *AppError {
+	return New(http.StatusBadRequest, CodeInvalidRequest, msg)
 }
 
 func Unauthorized(msg string) *AppError {
-	return &AppError{Code: http.StatusUnauthorized, Message: msg}
+	return New(http.StatusUnauthorized, CodeUnauthorized, msg)
 }
 
 func Forbidden(msg string) *AppError {
-	return &AppError{Code: http.StatusForbidden, Message: msg}
+	return New(http.StatusForbidden, CodeForbidden, msg)
 }
 
-func BadRequest(msg string) *AppError {
-	return &AppError{Code: http.StatusBadRequest, Message: msg}
+func NotFound(msg string) *AppError {
+	return New(http.StatusNotFound, CodeNotFound, msg)
 }
 
+// Conflict is a 409 without a specific code. New code should use one of
+// the specific constructors (NameConflict, IDConflict, ...) instead, since
+// clients branch on the code.
 func Conflict(msg string) *AppError {
-	return &AppError{Code: http.StatusConflict, Message: msg}
+	return New(http.StatusConflict, CodeConflict, msg)
 }
 
 func Internal(msg string, err error) *AppError {
-	return &AppError{Code: http.StatusInternalServerError, Message: msg, Err: err}
+	return &AppError{Status: http.StatusInternalServerError, Code: CodeInternal, Message: msg, Err: err}
 }
 
-// Wrap converts any error into an AppError, defaulting to 500 if it's
-// not already one of ours.
+// ── 400 ──────────────────────────────────────────────────────────────
+
+func InvalidName(msg string) *AppError {
+	return New(http.StatusBadRequest, CodeInvalidName, msg)
+}
+
+func InvalidParent(msg string) *AppError {
+	return New(http.StatusBadRequest, CodeInvalidParent, msg)
+}
+
+func InvalidTarget(msg string) *AppError {
+	return New(http.StatusBadRequest, CodeInvalidTarget, msg)
+}
+
+func MissingDeviceID() *AppError {
+	return New(http.StatusBadRequest, CodeMissingDeviceID, "X-Device-ID header is required")
+}
+
+// ── 401 / 403 ────────────────────────────────────────────────────────
+
+// UnauthorizedReason is a 401 with details.reason set to one of the
+// Reason* constants.
+func UnauthorizedReason(msg, reason string) *AppError {
+	return Unauthorized(msg).WithDetail("reason", reason)
+}
+
+func DeviceRevoked() *AppError {
+	return New(http.StatusForbidden, CodeDeviceRevoked, "this device has been revoked")
+}
+
+func DeviceNotOwned() *AppError {
+	return New(http.StatusForbidden, CodeDeviceNotOwned, "device is not registered to this user")
+}
+
+// ── 405 / 409 / 410 / 412 / 413 / 429 ────────────────────────────────
+
+func MethodNotAllowed() *AppError {
+	return New(http.StatusMethodNotAllowed, CodeMethodNotAllowed, "method not allowed")
+}
+
+// NameConflict reports a live item that already has the requested name.
+// existingType is "file" or "directory".
+func NameConflict(existingType string, existingID uuid.UUID) *AppError {
+	return New(http.StatusConflict, CodeNameConflict, "an item with this name already exists in this directory").
+		WithDetail("existing_type", existingType).
+		WithDetail("existing_id", existingID)
+}
+
+func IDConflict(msg string) *AppError {
+	return New(http.StatusConflict, CodeIDConflict, msg)
+}
+
+func EmailTaken() *AppError {
+	return New(http.StatusConflict, CodeEmailTaken, "an account with this email already exists")
+}
+
+func Cycle() *AppError {
+	return New(http.StatusConflict, CodeCycle, "cannot move a directory into itself or one of its descendants")
+}
+
+func ParentDeleted() *AppError {
+	return New(http.StatusConflict, CodeParentDeleted, "target parent directory is deleted")
+}
+
+func FileDeleted() *AppError {
+	return New(http.StatusConflict, CodeFileDeleted, "file is deleted; restore it first")
+}
+
+func CursorExpired() *AppError {
+	return New(http.StatusGone, CodeCursorExpired, "events after this cursor were pruned; do a Merkle sync")
+}
+
+// PreconditionFailed reports an If-Match mismatch. current is the resource
+// as it is now, so the client can decide what to do without another GET.
+func PreconditionFailed(current any) *AppError {
+	return New(http.StatusPreconditionFailed, CodePrecondition, "resource changed since it was last read").
+		WithDetail("current", current)
+}
+
+func PayloadTooLarge(limit int64) *AppError {
+	return New(http.StatusRequestEntityTooLarge, CodePayloadTooLarge, fmt.Sprintf("request body exceeds %d bytes", limit)).
+		WithDetail("limit_bytes", limit)
+}
+
+func RateLimited(retryAfter time.Duration) *AppError {
+	e := New(http.StatusTooManyRequests, CodeRateLimited, "too many requests")
+	e.RetryAfter = retryAfter
+	return e
+}
+
+// Wrap converts any error into an AppError. It finds an AppError anywhere
+// in the chain, maps a few well-known standard-library errors, and
+// otherwise returns a 500 that keeps err as its (logged) cause.
 func Wrap(err error) *AppError {
 	if err == nil {
 		return nil
 	}
-	if ae, ok := err.(*AppError); ok {
+
+	var ae *AppError
+	if errors.As(err, &ae) {
 		return ae
 	}
+
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		return PayloadTooLarge(mbe.Limit)
+	}
+
 	return Internal("internal server error", err)
 }
