@@ -15,6 +15,7 @@ type Directory struct {
 	Name       string
 	MerkleHash string
 	CreatedAt  time.Time
+	CreatedSeq int64 // seq of the dir_created event; 0 for the root
 	UpdatedSeq int64
 	DeletedAt  *time.Time
 	DeletedSeq *int64 // seq of the event that deleted it

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,10 @@ type Config struct {
 	refreshTokenTimeout time.Duration
 	jwtSecret           string
 
+	eventRetentionCount int64
+	eventRetentionAge   time.Duration
+	eventPruneInterval  time.Duration
+
 	postgresHost     string
 	postgresPort     string
 	postgresUser     string
@@ -42,6 +47,12 @@ func (c Config) LogFormat() string   { return c.logFormat }
 func (c Config) AccessTokenTimeout() time.Duration  { return c.accessTokenTimeout }
 func (c Config) RefreshTokenTimeout() time.Duration { return c.refreshTokenTimeout }
 func (c Config) JWTSecret() string                  { return c.jwtSecret }
+
+// Events are pruned only when they are both beyond the newest
+// EventRetentionCount and older than EventRetentionAge (PROTOCOL.md §3.4).
+func (c Config) EventRetentionCount() int64        { return c.eventRetentionCount }
+func (c Config) EventRetentionAge() time.Duration  { return c.eventRetentionAge }
+func (c Config) EventPruneInterval() time.Duration { return c.eventPruneInterval }
 
 func (c Config) PostgresHost() string     { return c.postgresHost }
 func (c Config) PostgresPort() string     { return c.postgresPort }
@@ -104,6 +115,20 @@ func Load() error {
 	}
 	str("JWT_SECRET", &cfg.jwtSecret)
 
+	if v := os.Getenv("EVENT_RETENTION_COUNT"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("EVENT_RETENTION_COUNT: %w", err)
+		}
+		cfg.eventRetentionCount = n
+	}
+	if err := dur("EVENT_RETENTION_AGE", &cfg.eventRetentionAge); err != nil {
+		return err
+	}
+	if err := dur("EVENT_PRUNE_INTERVAL", &cfg.eventPruneInterval); err != nil {
+		return err
+	}
+
 	str("POSTGRES_HOST", &cfg.postgresHost)
 	str("POSTGRES_PORT", &cfg.postgresPort)
 	str("POSTGRES_USER", &cfg.postgresUser)
@@ -138,6 +163,9 @@ func (c Config) ValidateForServer() error {
 	}
 	if f := strings.ToLower(c.logFormat); f != "text" && f != "json" {
 		return fmt.Errorf("LOG_FORMAT must be text or json, got %q", c.logFormat)
+	}
+	if c.eventRetentionCount < 1 || c.eventRetentionAge <= 0 || c.eventPruneInterval <= 0 {
+		return errors.New("EVENT_RETENTION_COUNT, EVENT_RETENTION_AGE and EVENT_PRUNE_INTERVAL must be positive")
 	}
 	return nil
 }

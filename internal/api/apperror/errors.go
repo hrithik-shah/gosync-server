@@ -35,6 +35,7 @@ const (
 	CodeCycle            Code = "cycle"
 	CodeParentDeleted    Code = "parent_deleted"
 	CodeFileDeleted      Code = "file_deleted"
+	CodeDirectoryDeleted Code = "directory_deleted"
 	CodeCursorExpired    Code = "cursor_expired"
 	CodePrecondition     Code = "precondition_failed"
 	CodePayloadTooLarge  Code = "payload_too_large"
@@ -193,6 +194,10 @@ func ParentDeleted() *AppError {
 
 func FileDeleted() *AppError {
 	return New(http.StatusConflict, CodeFileDeleted, "file is deleted; restore it first")
+}
+
+func DirectoryDeleted() *AppError {
+	return New(http.StatusConflict, CodeDirectoryDeleted, "directory is deleted; restore it first")
 }
 
 func CursorExpired() *AppError {

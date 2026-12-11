@@ -38,7 +38,7 @@ type PutSyncStateRequest struct {
 	LibraryID string `json:"library_id" validate:"required,uuid"`
 	// A pointer, so a missing field fails "required" while 0 is valid.
 	AckedSeq *int64 `json:"acked_seq" validate:"required,gte=0"`
-	RootHash string `json:"root_hash" validate:"required,len=64,hexadecimal,lowercase"`
+	RootHash string `json:"root_hash" validate:"required,sha256hex"`
 }
 
 func FromDevice(d dto.Device) DeviceInfo {

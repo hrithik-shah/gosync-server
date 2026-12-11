@@ -2,13 +2,45 @@ package router
 
 import "gosync/internal/api/controller"
 
+type libraryControllers struct {
+	library   *controller.LibraryController
+	directory *controller.DirectoryController
+	file      *controller.FileController
+	sync      *controller.SyncController
+}
+
 // LibraryRoutes registers the library endpoints. Everything under
 // /{library_id} runs behind requireAccess, which rejects callers who
-// aren't members.
-func LibraryRoutes(r *AppRouter, libraryCtrl *controller.LibraryController, requireAccess Middleware) {
-	r.Get("/", libraryCtrl.List)
+// aren't members. Mutations also need writer access and a registered,
+// non-revoked X-Device-ID, which becomes the events' origin.
+func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWriter, requireDevice Middleware) {
+	r.Get("/", c.library.List)
 	r.Route("/{library_id}", func(lib *AppRouter) {
 		lib.Use(requireAccess)
-		lib.Get("/", libraryCtrl.Get)
+		lib.Get("/", c.library.Get)
+
+		write := lib.With(requireWriter, requireDevice)
+
+		write.Post("/directories", c.directory.Create)
+		lib.Get("/directories/{directory_id}", c.directory.Get)
+		write.Patch("/directories/{directory_id}", c.directory.Update)
+		write.Delete("/directories/{directory_id}", c.directory.Delete)
+		write.Post("/directories/{directory_id}/restore", c.directory.Restore)
+		lib.Get("/directories/{directory_id}/children", c.directory.Children)
+
+		write.Post("/files", c.file.Create)
+		lib.Get("/files/{file_id}", c.file.Get)
+		write.Patch("/files/{file_id}", c.file.Update)
+		write.Delete("/files/{file_id}", c.file.Delete)
+		write.Post("/files/{file_id}/restore", c.file.Restore)
+		write.Post("/files/{file_id}/versions", c.file.CreateVersion)
+		lib.Get("/files/{file_id}/versions", c.file.ListVersions)
+		lib.Get("/files/{file_id}/versions/{version_id}", c.file.GetVersion)
+
+		// Sync only reads: readers can sync too, and need no device.
+		lib.Post("/sync/plan", c.sync.Plan)
+		lib.Get("/sync/events", c.sync.Events)
+		lib.Post("/sync/tree", c.sync.Tree)
+		lib.Get("/sync/watch", c.sync.Watch)
 	})
 }

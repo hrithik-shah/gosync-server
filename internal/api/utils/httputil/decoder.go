@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/go-playground/validator/v10"
@@ -29,8 +30,15 @@ func newValidator() *validator.Validate {
 		}
 		return name
 	})
+	// sha256hex: 64 lowercase hex characters, the contract's Hash.
+	// ("hexadecimal" would also accept a 0x prefix and uppercase.)
+	_ = v.RegisterValidation("sha256hex", func(fl validator.FieldLevel) bool {
+		return sha256Hex.MatchString(fl.Field().String())
+	})
 	return v
 }
+
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // DecodeAndValidate decodes a JSON request body into dst, then runs
 // struct-tag validation on it. Failures become:

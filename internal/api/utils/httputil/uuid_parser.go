@@ -14,7 +14,7 @@ import (
 func ParseUUIDParam(r *http.Request, name string) (uuid.UUID, error) {
 	id, err := uuid.Parse(chi.URLParam(r, name))
 	if err != nil {
-		return uuid.Nil, apperror.BadRequest("invalid " + name)
+		return uuid.Nil, apperror.BadRequest(name+" must be a UUID").WithDetail("field", name).WithDetail("rule", "uuid")
 	}
 	return id, nil
 }

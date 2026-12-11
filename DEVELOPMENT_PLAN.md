@@ -16,7 +16,7 @@ Clients (Phase 5) are built against the protocol that Phases 1–4 define.
 
 ## Where the code is today
 
-Phase 0 is complete (see its "Outcome" below). The server builds, migrates a clean database, and serves auth, devices, libraries and `/meta/protocol` exactly as `api/openapi.yaml` describes; integration tests check every response against the contract. Directories, files, versions, events and sync are Phase 1. The old file/directory/sync controllers and services were removed rather than ported, because Phase 1 rewrites them to the contract. `internal/storage/garage.go` is still a stub for Phase 2.
+Phases 0 and 1 are complete (see each phase's "Outcome"). The server implements every endpoint in `api/openapi.yaml`: auth, devices, libraries, directories, files, the version DAG, the event log, Merkle trees and the sync endpoints, including the Server-Sent Events watch stream. Integration tests check every request and response against the contract, and a reference client in `internal/testclient` proves that clients converge. Content is still metadata only: `internal/storage/garage.go` is a stub for Phase 2.
 
 ---
 
@@ -151,6 +151,28 @@ POST /sync/{lib}/plan  { cursor_seq, root_hash }
 - End-to-end: a scripted "client" in Go (in `internal/testclient`) syncs via events and via Merkle, and both paths converge on the same tree. This becomes the reference client the Swift clients are checked against.
 
 **Done when:** two simulated clients, editing concurrently and syncing offline then online, converge to identical trees, with conflicts visible as multi-head files.
+
+### Outcome (done)
+
+All of 1.1–1.5 is built to `api/openapi.yaml` and `api/PROTOCOL.md`; `00002_phase1_sync.sql` adds `created_seq` and parent indexes. Where the build differs from the plan above, or settles something it left open:
+
+- **One write path.** Every mutation runs in `treeStore.write`: lock the library row, take seqs, write rows and events, update Merkle hashes up to the root (stopping early once a hash comes out unchanged), store the new `event_seq`, commit, then wake watchers. Commit order is seq order, so the event log never has gaps a reader could skip.
+- **Restore scope.** Restoring a directory brings back exactly the part of its subtree that the same delete removed (matched by `deleted_seq`). Items deleted earlier on their own stay deleted, and items restored elsewhere in the meantime stay where they are. A folder whose parent is still deleted needs a new `parent_id`. The restored subtree's hashes are recomputed, because they can be stale.
+- **New error code:** `directory_deleted` (409), the directory counterpart of `file_deleted`, for renaming or moving a deleted folder.
+- **Plan safety row.** `/sync/plan` sends a client that claims `cursor_seq == head_seq` with a different root hash to a Merkle walk, so a client that drifted (for example by breaking the cursor rule in PROTOCOL.md §3.3) repairs itself instead of staying wrong.
+- **Watch fan-out is in-process** (`service.Broker`), so the server is single-instance for now. Running several instances needs Postgres `LISTEN/NOTIFY` behind the same interface.
+- **Retention** is configured by `EVENT_RETENTION_COUNT` (10 000), `EVENT_RETENTION_AGE` (30d) and `EVENT_PRUNE_INTERVAL` (1h). An event is pruned only when it is past both limits.
+- **Tuning constants:** K = 5000 pending events before the plan prefers a Merkle walk, and 5000 tree entries per directory page. `SyncService.SetTuning` lowers both in tests, so small trees exercise those paths.
+- **Hand-written handlers, no oapi-codegen.** The contract tests already catch any drift from the spec, so generated types weren't needed.
+- **Not done yet:** tombstones are never purged. Restore needs them; purging belongs with trash and snapshots in 5.1.
+
+Tests:
+
+- **Integration:** every endpoint, checked against the contract. Covers idempotent replays, `If-Match`/412, name rules, cycles, delete and restore, paging, fork and merge, pruning and 410, library roles and device checks, and the watch stream.
+- **Invariants** (`testutil.CheckInvariants`): incremental Merkle hashes equal a full recompute, heads are exactly the DAG's sinks, and seqs have no gaps. Random operation sequences check them after every step.
+- **Concurrency:** 12 simultaneous edits of one file give 12 heads and 12 events, and parallel structural writes lose nothing.
+- **Convergence** (`internal/testclient`): offline edits by two clients, a stale client after pruning (a Merkle walk), a brand-new device, and three clients doing random edits with syncs and pruning in between. Every case ends with all clients' root hashes equal to the server's.
+- **The tests catch real bugs.** Planted bugs that each of these caught: a stopped hash update, parents left in the heads, a skipped subtree recompute on restore, an off-by-one events page, a version event missing heads, and a tree page cursor that skips an entry.
 
 ---
 

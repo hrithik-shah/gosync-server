@@ -165,6 +165,15 @@ func (c *APIClient) send(req *http.Request) *Response {
 	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: data}
 }
 
+// Want fails the test unless the response has the given status.
+func (r *Response) Want(t testing.TB, status int) *Response {
+	t.Helper()
+	if r.Status != status {
+		t.Fatalf("status %d, want %d; body: %s", r.Status, status, r.Body)
+	}
+	return r
+}
+
 // JSON decodes the response body into v.
 func (r *Response) JSON(t testing.TB, v any) {
 	t.Helper()

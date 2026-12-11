@@ -26,4 +26,17 @@ const (
 	MaxEventPage         = 1000
 	MaxTreeBatch         = 100
 	EventReplayThreshold = 5000
+
+	// MaxTreeEntriesPage caps the entries of one directory in one
+	// /sync/tree response; larger directories are paged.
+	MaxTreeEntriesPage = 5000
+	// MaxVersionParents caps parent_version_ids (PROTOCOL.md §2.2).
+	MaxVersionParents = 32
+	// MaxNameBytes caps a file or directory name (PROTOCOL.md §1).
+	MaxNameBytes = 255
+
+	DefaultChildrenPage = 200
+	MaxChildrenPage     = 1000
+	DefaultVersionPage  = 100
+	MaxVersionPage      = 500
 )

@@ -55,6 +55,8 @@ func run() error {
 	defer database.Close(db)
 
 	libraries := service.NewLibraryService(db)
+	broker := service.NewBroker()
+	syncSvc := service.NewSyncService(db, broker)
 	handler := router.New(router.Deps{
 		DB: db,
 		Auth: service.NewAuthService(db, service.AuthConfig{
@@ -62,11 +64,16 @@ func run() error {
 			AccessTTL:  cfg.AccessTokenTimeout(),
 			RefreshTTL: cfg.RefreshTokenTimeout(),
 		}),
-		Devices:   service.NewDeviceService(db, libraries),
-		Libraries: libraries,
-		JWTSecret: cfg.JWTSecret(),
-		Logger:    logger,
+		Devices:     service.NewDeviceService(db, libraries),
+		Libraries:   libraries,
+		Directories: service.NewDirectoryService(db, broker),
+		Files:       service.NewFileService(db, broker),
+		Sync:        syncSvc,
+		JWTSecret:   cfg.JWTSecret(),
+		Logger:      logger,
 	})
+
+	go syncSvc.RunPruner(ctx, cfg.EventPruneInterval(), cfg.EventRetentionCount(), cfg.EventRetentionAge())
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port(),
@@ -77,6 +84,10 @@ func run() error {
 		// No WriteTimeout: the sync watch stream (Phase 1) is long-lived.
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
+
+	// Shutdown waits for handlers to finish, and watch streams never do
+	// on their own: closing the broker ends them.
+	srv.RegisterOnShutdown(broker.Close)
 
 	serveErr := make(chan error, 1)
 	go func() {

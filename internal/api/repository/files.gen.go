@@ -33,6 +33,7 @@ func newFile(db *gorm.DB, opts ...gen.DOOption) file {
 	_file.Name = field.NewString(tableName, "name")
 	_file.MerkleHash = field.NewString(tableName, "merkle_hash")
 	_file.CreatedAt = field.NewTime(tableName, "created_at")
+	_file.CreatedSeq = field.NewInt64(tableName, "created_seq")
 	_file.UpdatedSeq = field.NewInt64(tableName, "updated_seq")
 	_file.DeletedAt = field.NewTime(tableName, "deleted_at")
 	_file.DeletedSeq = field.NewInt64(tableName, "deleted_seq")
@@ -52,6 +53,7 @@ type file struct {
 	Name       field.String
 	MerkleHash field.String
 	CreatedAt  field.Time
+	CreatedSeq field.Int64
 	UpdatedSeq field.Int64
 	DeletedAt  field.Time
 	DeletedSeq field.Int64
@@ -77,6 +79,7 @@ func (f *file) updateTableName(table string) *file {
 	f.Name = field.NewString(table, "name")
 	f.MerkleHash = field.NewString(table, "merkle_hash")
 	f.CreatedAt = field.NewTime(table, "created_at")
+	f.CreatedSeq = field.NewInt64(table, "created_seq")
 	f.UpdatedSeq = field.NewInt64(table, "updated_seq")
 	f.DeletedAt = field.NewTime(table, "deleted_at")
 	f.DeletedSeq = field.NewInt64(table, "deleted_seq")
@@ -104,13 +107,14 @@ func (f *file) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (f *file) fillFieldMap() {
-	f.fieldMap = make(map[string]field.Expr, 9)
+	f.fieldMap = make(map[string]field.Expr, 10)
 	f.fieldMap["id"] = f.ID
 	f.fieldMap["library_id"] = f.LibraryID
 	f.fieldMap["parent_id"] = f.ParentID
 	f.fieldMap["name"] = f.Name
 	f.fieldMap["merkle_hash"] = f.MerkleHash
 	f.fieldMap["created_at"] = f.CreatedAt
+	f.fieldMap["created_seq"] = f.CreatedSeq
 	f.fieldMap["updated_seq"] = f.UpdatedSeq
 	f.fieldMap["deleted_at"] = f.DeletedAt
 	f.fieldMap["deleted_seq"] = f.DeletedSeq

@@ -832,7 +832,8 @@ components:
         - `id_conflict`: the client-supplied ID exists with a different body
         - `cycle`: move would put a directory inside itself
         - `parent_deleted`: target parent is a tombstone
-        - `file_deleted`: new version on a deleted file
+        - `file_deleted`: new version, rename or move on a deleted file
+        - `directory_deleted`: rename or move of a deleted directory
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -1056,7 +1057,10 @@ components:
           type: string
           format: date-time
           description: Client-reported modification time. Informational only.
-        device_id: { $ref: '#/components/schemas/UUID' }
+        device_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          nullable: true
+          description: Device that uploaded it; `null` if that device was since deleted.
         created_at: { type: string, format: date-time }
         seq:
           allOf: [{ $ref: '#/components/schemas/Seq' }]
@@ -1191,8 +1195,10 @@ components:
           description: Origin device; `null` for server-originated events (e.g. purge).
         occurred_at: { type: string, format: date-time }
         payload:
-          description: Shape is determined by `type`.
-          oneOf:
+          description: |
+            Shape is determined by `type` (listed as `anyOf` because some shapes
+            overlap, e.g. `DirRestoredPayload` also satisfies `DirCreatedPayload`).
+          anyOf:
             - $ref: '#/components/schemas/DirCreatedPayload'
             - $ref: '#/components/schemas/DirRenamedPayload'
             - $ref: '#/components/schemas/DirMovedPayload'

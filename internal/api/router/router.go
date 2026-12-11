@@ -5,6 +5,7 @@ package router
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	httpSwagger "github.com/swaggo/http-swagger"
@@ -64,13 +65,20 @@ func (ar *AppRouter) With(mws ...Middleware) *AppRouter {
 // Deps is everything the router needs. main builds it from the config;
 // tests build it against a test database.
 type Deps struct {
-	DB        *gorm.DB // used by /ready
-	Auth      *service.AuthService
-	Devices   *service.DeviceService
-	Libraries *service.LibraryService
+	DB          *gorm.DB // used by /ready
+	Auth        *service.AuthService
+	Devices     *service.DeviceService
+	Libraries   *service.LibraryService
+	Directories *service.DirectoryService
+	Files       *service.FileService
+	Sync        *service.SyncService
 
 	JWTSecret string
 	Logger    *slog.Logger
+
+	// WatchPing is the keep-alive interval of /sync/watch streams; zero
+	// means controller.DefaultWatchPing.
+	WatchPing time.Duration
 
 	// Per-IP limit on login, register and refresh. Zero values mean the
 	// defaults from package config.
@@ -114,7 +122,12 @@ func New(d Deps) http.Handler {
 
 	authCtrl := controller.NewAuthController(d.Auth)
 	deviceCtrl := controller.NewDeviceController(d.Devices)
-	libraryCtrl := controller.NewLibraryController(d.Libraries)
+	libraryCtrls := libraryControllers{
+		library:   controller.NewLibraryController(d.Libraries),
+		directory: controller.NewDirectoryController(d.Directories),
+		file:      controller.NewFileController(d.Files),
+		sync:      controller.NewSyncController(d.Sync, d.WatchPing),
+	}
 	metaCtrl := controller.NewMetaController()
 
 	r.Route("/api/v1", func(api *AppRouter) {
@@ -130,11 +143,11 @@ func New(d Deps) http.Handler {
 
 			sub.Route("/devices", func(s *AppRouter) { DeviceRoutes(s, deviceCtrl) })
 			sub.Route("/libraries", func(s *AppRouter) {
-				LibraryRoutes(s, libraryCtrl, middleware.RequireLibraryAccess(d.Libraries))
+				LibraryRoutes(s, libraryCtrls,
+					middleware.RequireLibraryAccess(d.Libraries),
+					middleware.RequireLibraryRole(middleware.RoleWriter),
+					middleware.RequireDevice(d.Devices))
 			})
-			// Phase 1 mounts the library-scoped file, directory and sync
-			// routes under /libraries/{library_id}; their mutations use
-			// RequireLibraryRole(RoleWriter) and RequireDevice(d.Devices).
 		})
 	})
 

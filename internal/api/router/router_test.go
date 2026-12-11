@@ -2,60 +2,35 @@ package router_test
 
 import (
 	"bytes"
-	"io"
-	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 
 	"gosync/api"
 	"gosync/internal/api/payload"
 	"gosync/internal/api/router"
-	"gosync/internal/api/service"
 	"gosync/internal/api/utils/jwtutil"
 	"gosync/internal/config"
 	"gosync/internal/merkle"
 	"gosync/internal/testutil"
 )
 
-const testJWTSecret = "router-test-secret-at-least-32-bytes-long"
+const testJWTSecret = testutil.JWTSecret
 
 type env struct {
 	db  *gorm.DB
 	api *testutil.APIClient
+	srv *testutil.Server
 }
 
 func newEnv(t *testing.T, opts ...func(*router.Deps)) *env {
 	t.Helper()
-	db := testutil.NewDB(t)
-	libraries := service.NewLibraryService(db)
-	deps := router.Deps{
-		DB: db,
-		Auth: service.NewAuthService(db, service.AuthConfig{
-			JWTSecret:  testJWTSecret,
-			AccessTTL:  15 * time.Minute,
-			RefreshTTL: 24 * time.Hour,
-			BcryptCost: bcrypt.MinCost,
-		}),
-		Devices:                service.NewDeviceService(db, libraries),
-		Libraries:              libraries,
-		JWTSecret:              testJWTSecret,
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
-		AuthRateLimitBurst:     1000,
-		AuthRateLimitPerMinute: 1000,
-	}
-	for _, o := range opts {
-		o(&deps)
-	}
-	srv := httptest.NewServer(router.New(deps))
-	t.Cleanup(srv.Close)
-	return &env{db: db, api: testutil.NewAPIClient(t, srv.URL)}
+	s := testutil.NewServer(t, opts...)
+	return &env{db: s.DB, api: s.API, srv: s}
 }
 
 type user struct {

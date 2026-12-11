@@ -15,6 +15,7 @@ type File struct {
 	Name       string
 	MerkleHash string
 	CreatedAt  time.Time
+	CreatedSeq int64 // seq of the file_created event
 	UpdatedSeq int64
 	DeletedAt  *time.Time
 	DeletedSeq *int64 // seq of the event that deleted it

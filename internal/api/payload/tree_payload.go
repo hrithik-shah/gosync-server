@@ -1,0 +1,105 @@
+package payload
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+
+	"gosync/internal/api/dto"
+)
+
+// Response bodies for directories, files, versions and sync are the dto
+// types, which are already in the contract's wire format (see dto).
+type (
+	Directory         = dto.Directory
+	File              = dto.File
+	Version           = dto.Version
+	DirectoryMutation = dto.DirectoryMutation
+	FileMutation      = dto.FileMutation
+	VersionMutation   = dto.VersionMutation
+	ChildPage         = dto.ChildPage
+	VersionPage       = dto.VersionPage
+	SyncPlan          = dto.SyncPlan
+	EventPage         = dto.EventPage
+	TreeResponse      = dto.TreeResponse
+)
+
+// Names are validated by the service (invalid_name), not here, so their
+// rules live in one place.
+
+type CreateDirectoryRequest struct {
+	ID       string `json:"id" validate:"required,uuid"`
+	ParentID string `json:"parent_id" validate:"required,uuid"`
+	Name     string `json:"name" validate:"required"`
+}
+
+// UpdateItemRequest renames and/or moves; at least one field is needed.
+type UpdateItemRequest struct {
+	Name     *string `json:"name"`
+	ParentID *string `json:"parent_id" validate:"omitempty,uuid"`
+}
+
+type RestoreRequest struct {
+	ParentID *string `json:"parent_id" validate:"omitempty,uuid"`
+	Name     *string `json:"name"`
+}
+
+type NewVersion struct {
+	ID          string    `json:"id" validate:"required,uuid"`
+	Size        *int64    `json:"size" validate:"required,gte=0"`
+	ContentHash string    `json:"content_hash" validate:"required,sha256hex"`
+	Mtime       time.Time `json:"mtime" validate:"required"`
+}
+
+type CreateFileRequest struct {
+	ID       string     `json:"id" validate:"required,uuid"`
+	ParentID string     `json:"parent_id" validate:"required,uuid"`
+	Name     string     `json:"name" validate:"required"`
+	Version  NewVersion `json:"version" validate:"required"`
+}
+
+type CreateVersionRequest struct {
+	NewVersion
+	ParentVersionIDs []string `json:"parent_version_ids" validate:"required,min=1,max=32,unique,dive,uuid"`
+}
+
+type SyncPlanRequest struct {
+	CursorSeq *int64 `json:"cursor_seq" validate:"required,gte=0"`
+	RootHash  string `json:"root_hash" validate:"required,sha256hex"`
+}
+
+type SyncTreeDirectory struct {
+	ID            string `json:"id" validate:"required,uuid"`
+	EntriesCursor string `json:"entries_cursor"`
+}
+
+type SyncTreeRequest struct {
+	Directories []SyncTreeDirectory `json:"directories" validate:"required,min=1,max=100,dive"`
+}
+
+func (v NewVersion) Input() dto.NewVersionInput {
+	return dto.NewVersionInput{
+		ID:          uuid.MustParse(v.ID), // validated
+		Size:        *v.Size,
+		ContentHash: v.ContentHash,
+		Mtime:       v.Mtime,
+	}
+}
+
+// UUIDs parses already-validated UUID strings.
+func UUIDs(ss []string) []uuid.UUID {
+	out := make([]uuid.UUID, len(ss))
+	for i, s := range ss {
+		out[i] = uuid.MustParse(s)
+	}
+	return out
+}
+
+// OptionalUUID parses an already-validated optional UUID string.
+func OptionalUUID(s *string) *uuid.UUID {
+	if s == nil {
+		return nil
+	}
+	id := uuid.MustParse(*s)
+	return &id
+}

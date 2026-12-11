@@ -213,7 +213,7 @@ The server stores `merkle_hash` on every file and directory row. After each muta
 | Create directory / file / version / device | Yes | Same ID + same body → `200` with the original result. Same ID + different body → `409 id_conflict`. |
 | PATCH rename/move | Yes | Setting the same name or parent again is a no-op. With `If-Match`, a retry after a lost success returns `412`. The client compares `details.current` with what it wanted and treats a match as success. |
 | DELETE | Yes | Deleting a tombstone returns `200` with the original `seq`. |
-| Restore | Yes | Restoring a live item returns `200` with no new event. |
+| Restore | Yes | Restoring a live item returns `200` with no new event. Restoring a directory brings back the part of its subtree that the same delete removed; if an ancestor's delete took it, the ancestor stays deleted, so restore it elsewhere or restore the ancestor. |
 
 Clients retry on network errors, `429` and `5xx`, using exponential backoff with jitter. They do not retry other `4xx` responses.
 
@@ -242,7 +242,8 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 409 | `id_conflict` | Client ID reused with a different body |
 | 409 | `cycle` | Moving a directory into its own subtree |
 | 409 | `parent_deleted` | Target parent is a tombstone |
-| 409 | `file_deleted` | New version on a deleted file |
+| 409 | `file_deleted` | New version, rename or move on a deleted file. Restore it first |
+| 409 | `directory_deleted` | Rename or move of a deleted directory. Restore it first |
 | 410 | `cursor_expired` | Events after the cursor were pruned |
 | 412 | `precondition_failed` | `If-Match` mismatch; `details.current` = current resource |
 | 413 | `payload_too_large` | Body exceeds the limit (1 MiB for Phase 1 JSON); `details.limit_bytes` |
