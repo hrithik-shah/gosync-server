@@ -1,0 +1,270 @@
+# gosync Sync Protocol — v1 (Phase 1)
+
+This document and [`openapi.yaml`](./openapi.yaml) together are the contract.
+`openapi.yaml` defines request and response shapes. This document defines the
+behavior that a schema can't express. "MUST", "SHOULD" and "MAY" are used as in RFC 2119.
+
+## 1. Model
+
+```
+Library ── root Directory ──┬── Directory ── …
+                            └── File ── version DAG (heads ⊆ versions)
+```
+
+- **Library**: the unit of sync. It owns one root directory, one event sequence (`seq`) and one Merkle root. Phase 1 gives each user one default library.
+- **Directory / File**: identity rows with a mutable placement (`parent_id`, `name`). Deleting one sets `deleted_at` (a tombstone).
+- **Version**: immutable file content metadata (`size`, `content_hash`, `mtime`) plus `parent_version_ids`. Versions form a DAG per file. Placement is never versioned.
+- **IDs**: UUIDs. Clients MUST generate the IDs of directories, files, versions and devices they create, which makes retries safe (§6).
+- **Names**: NFC-normalized UTF-8, 1–255 bytes, no `/` or NUL, not `.` or `..`. The server compares names byte for byte, so names are case-sensitive.
+  - Clients on case-insensitive filesystems (default macOS/iOS) MUST handle two server names that differ only by case, e.g. by presenting one of them under a suffixed local name.
+  - Clients MUST convert local names to NFC before sending them. macOS APIs may return NFD.
+- **Uniqueness**: within one directory, at most one live item (file or directory) may have a given name.
+
+## 2. Version DAG
+
+### 2.1 Head rule
+
+Every new version applies, atomically:
+
+```
+heads := (heads − parent_version_ids) ∪ {new_version_id}
+```
+
+| Situation | Request | Result |
+|---|---|---|
+| Normal edit | `parents = [h]`, `h` is the only head | Fast-forward. 1 head. |
+| Concurrent edit | `parents = [p]`, `p` is no longer a head | Fork. `p` gets a second child; the file now has 2 heads and `conflict = true`. |
+| Concurrent edit, both clients from the same base | Both send `parents = [h]` | The first fast-forwards; the second forks. |
+| Merge | `parents = [h1, h2, …]`, all current heads | One version with several parents. Back to 1 head. |
+| Partial merge | `parents` = some of the heads | Only those heads are replaced; the file may still be in conflict. |
+| Restore old content | `parents = current heads`, `content_hash` = the old version's hash | A new version. History is never rewritten. |
+
+The server **never rejects a version because its base is stale**. A stale base produces a fork instead. The server never merges content; clients and the web UI do.
+
+### 2.2 Validation
+
+- `parent_version_ids` MUST be non-empty, at most 32 entries, unique, and all MUST belong to the same file. Otherwise the server returns `400 invalid_parent`.
+- A parent that is not a head is allowed (that is how a fork happens). The server doesn't check that `parents` is minimal: if one parent is an ancestor of another, it is accepted as given.
+- New versions on a deleted file return `409 file_deleted`. Restore the file first.
+
+### 2.3 Client conflict handling (recommended)
+
+When a file has more than one head, a client SHOULD keep the head it authored (or the newest by `created_at`) at the original path, and show the other heads as `name (conflict from <device name> <yyyy-mm-dd>).ext`. To resolve the conflict, it uploads a version whose parents are all the heads.
+
+## 3. Events
+
+### 3.1 Guarantees
+
+- Each successful mutation writes its event(s) **in the same transaction** as the change.
+- `seq` is per library, starts at 1, increases by exactly 1 per event, and is assigned in commit order. If a client has seen seq N, it has seen every event ≤ N.
+- One request may produce several events (a PATCH that renames and moves produces `*_renamed` then `*_moved`). The response's `seq` is the highest one.
+- `device_id` is the device that made the change (from `X-Device-ID`). It is `null` for server-originated events.
+
+### 3.2 Applying events (client)
+
+Clients apply events in `seq` order and MUST make applying an event idempotent: applying it to a state that already reflects it is a no-op. The cursor is persisted after applying each page.
+
+| Event | Client action |
+|---|---|
+| `dir_created` / `file_created` | Create the item if it's missing. |
+| `*_renamed` / `*_moved` | Set the item's `name` / `parent_id` to the event's new value. |
+| `dir_deleted` | Remove the directory **and its subtree** locally. Descendants get no events of their own. |
+| `file_deleted` | Remove the file. |
+| `dir_restored` | Recreate the directory, then fetch its subtree with `POST /sync/tree` starting at `dir_id`. |
+| `file_restored` | Recreate the file with the given `heads`. |
+| `version_created` | Add `version`; set the file's heads to `heads`. |
+| Unknown type | Skip it and advance the cursor. A client that cares SHOULD schedule a Merkle sync. |
+
+- **Own events:** a client MAY skip events whose `device_id` is its own, since it already applied the change locally, but it MUST still advance its cursor past them.
+- **Unknown target:** if an event refers to an item the client doesn't have (for example a rename of a file it never received), the client SHOULD fetch the item with `GET` or mark its parent directory for a Merkle sync. It MUST NOT stop.
+
+### 3.3 The cursor
+
+The cursor is the highest `seq` the client has applied **from the event stream**. Only three things may change it:
+
+| Source | New cursor |
+|---|---|
+| Applying a page from `GET /sync/events` | `seq` of the last event applied |
+| A plan that returns `up_to_date` | `plan.head_seq` |
+| Finishing a Merkle walk (§4.3) | the cursor reached by the replay after `S0` |
+
+A client MUST NOT set its cursor from any other number. In particular:
+
+- **Not from its own write's response.** A write returns the `seq` of the event it produced, but events between the client's cursor and that `seq` may come from other devices. For example: the cursor is 100, the client renames a file, and the response says `seq: 105`. Events 101–104 may be another device's changes. Jumping to 105 skips them permanently: the next `GET /sync/events?after=105` never returns them, and because the cursor looks current, the plan keeps choosing `events` mode and never triggers a Merkle walk.
+- **Not from `head_seq`** in a watch message, an `EventPage` or a `/sync/tree` response. Those report where the server is, not what the client has applied.
+
+The client's own events arrive in the stream like everyone else's. It skips applying them by `device_id` (§3.2) and moves its cursor past them as usual. A client MAY keep the `seq` from a write response for other uses, such as the item's `updated_seq` for a later `If-Match`.
+
+### 3.4 Retention
+
+The server keeps the most recent N events or D days of events per library (server config). `Library.min_retained_seq` is the oldest seq still stored. A cursor `c` can be served by the events endpoint only if `c ≥ min_retained_seq − 1`. Otherwise `GET /sync/events` returns `410 cursor_expired`.
+
+## 4. Sync loop
+
+```
+loop:
+  1. PUSH  – send queued local changes (creates, versions, renames, moves, deletes)
+  2. PLAN  – POST /sync/plan {cursor_seq, root_hash}
+  3. PULL  – by plan.mode (below)
+  4. ACK   – PUT /devices/{id}/sync-state {library_id, acked_seq, root_hash}
+  5. WAIT  – GET /sync/watch until head_seq > cursor (or a local change happens)
+```
+
+Push comes before pull so that local edits produce forks against the server's state, not silent overwrites. A content push is never rejected for being stale (§2.1). A rename, move or delete MAY carry `If-Match`; on `412`, the client pulls and then decides again.
+
+### 4.1 Plan decision (server)
+
+The server checks these in order:
+
+| # | Condition | `mode` |
+|---|---|---|
+| 1 | `root_hash` == server root hash | `up_to_date`: client sets cursor := `head_seq` |
+| 2 | `cursor_seq == head_seq` (the client claims to be current, but its hash differs) | `merkle` |
+| 3 | `cursor_seq > head_seq` (the server was restored from a backup, or the client mixed up libraries) | `merkle` |
+| 4 | `cursor_seq < min_retained_seq − 1` | `merkle` |
+| 5 | `head_seq − cursor_seq > K` (`event_replay_threshold`) | `merkle` |
+| 6 | otherwise | `events` |
+
+A fresh client sends `cursor_seq = 0` and `root_hash = empty_directory_hash`.
+
+Row 2 is a safety net. A client whose cursor equals `head_seq` has, by definition, applied every event, so a hash mismatch means its local state has drifted: it broke §3.3, it has a bug in applying events, or its local store is corrupt. Replaying events can't fix that, so the server sends it to a Merkle walk. Row 2 catches the drift only once the client has caught up to `head_seq`, so it doesn't replace §3.3.
+
+### 4.2 Events mode
+
+```
+after := cursor
+repeat:
+  page := GET /sync/events?after=<after>&limit=…
+  apply page.events (§3.2); after := last seq; persist cursor
+until !page.has_more
+```
+
+If any page returns `410`, switch to Merkle mode.
+
+### 4.3 Merkle mode
+
+```
+S0 := plan.head_seq
+queue := [library.root_directory_id]
+while queue not empty:
+  nodes := POST /sync/tree {directories: up to 100 from queue (+ entries_cursor)}
+  for node in nodes:
+    if node.hash == local_hash(node.id): continue
+    for entry in node.entries:
+      local := lookup_by_id(entry.id)              # by ID, not by path
+      if local missing or local.hash != entry.hash or local placement differs:
+        upsert(entry, parent = node.id)            # a move shows up as a parent change
+        if entry.type == directory and local.hash != entry.hash: queue.push(entry.id)
+    delete local children of node.id whose ids are not in the server's entries
+      (unless a later page of this node, or a move found elsewhere in the walk, accounts for them)
+    if node.next_entries_cursor: queue.push(node.id with cursor)
+then run events mode with after := S0
+```
+
+- Match items **by ID**, so a moved subtree is reparented rather than deleted and re-created.
+- Delay local deletes until the walk finishes: an item missing from its old directory may show up under a new parent later in the walk.
+- Writes can land on the server during the walk, so `/sync/tree` responses may reflect seqs later than `S0`. Replaying events after `S0` brings the client to a consistent state, because applying events is idempotent (§3.2).
+- After the walk, the client's root hash SHOULD equal the server's. If it doesn't, the client logs a diagnostic and runs the walk again. Persistent mismatch is a client bug that the test vectors (§5.3) should catch.
+
+### 4.4 Watch
+
+`GET /sync/watch` is Server-Sent Events. It sends `event: head` with `{"head_seq": n}` on connect and whenever `head_seq` advances, coalesced. Ping comments are sent every 25 s. Clients reconnect with backoff (1 s → 60 s, with jitter). The stream is only a notification; the data always comes from `/sync/events`.
+
+## 5. Merkle hashes (`gosync-merkle-v1`)
+
+`H` = SHA-256. Hashes are sent as 64 lowercase hex characters, and as 32 raw bytes inside hash inputs.
+
+### 5.1 Encoding
+
+```
+uuid16(x)  = the 16 bytes of the UUID in RFC 4122 network byte order
+u16be/u32be = big-endian unsigned integers
+
+file_hash(file) =
+  H( "F" ‖ u32be(n) ‖ for each head, sorted ascending by uuid16(version_id):
+                         uuid16(version_id) ‖ content_hash[32] )
+
+dir_hash(dir) =
+  H( "D" ‖ u32be(n) ‖ for each LIVE child, sorted ascending by uuid16(child_id):
+                         kind[1] ‖ uuid16(child_id) ‖ u16be(len(name)) ‖ name ‖ child_hash[32] )
+
+  kind = "F" (0x46) for files, "D" (0x44) for directories
+  name = NFC UTF-8 bytes
+```
+
+- An item's own name is **not** part of its hash. It is part of its parent's entry, so a rename changes the parent's hash and every ancestor's.
+- Tombstoned children are excluded.
+- The library root has no name. Its `dir_hash` is the library's `root_hash`.
+- Empty directory: `H("D" ‖ 00 00 00 00)` = `093f931703155bc6bf1c13039ffdb49856410b2b359c93cab8e52059073ecef9`.
+- Not hashed: `mtime`, `size`, timestamps, tags, device IDs. Two clients that agree on structure, names and heads agree on the hash.
+
+### 5.2 Server maintenance
+
+The server stores `merkle_hash` on every file and directory row. After each mutation it recomputes the affected item and every ancestor up to the root, inside the same transaction, under the library's sequence lock. A move recomputes both the old and the new ancestor chains.
+
+### 5.3 Test vectors
+
+[`testdata/merkle_vectors.json`](./testdata/merkle_vectors.json) contains file and directory cases, including a two-head file and a non-ASCII name. Entries in the vectors are deliberately unsorted. Every implementation (Go server, Swift client, web UI) MUST pass them in its test suite.
+
+## 6. Retries and idempotency
+
+| Request | Safe to retry? | How |
+|---|---|---|
+| Create directory / file / version / device | Yes | Same ID + same body → `200` with the original result. Same ID + different body → `409 id_conflict`. |
+| PATCH rename/move | Yes | Setting the same name or parent again is a no-op. With `If-Match`, a retry after a lost success returns `412`. The client compares `details.current` with what it wanted and treats a match as success. |
+| DELETE | Yes | Deleting a tombstone returns `200` with the original `seq`. |
+| Restore | Yes | Restoring a live item returns `200` with no new event. |
+
+Clients retry on network errors, `429` and `5xx`, using exponential backoff with jitter. They do not retry other `4xx` responses.
+
+## 7. Errors
+
+Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": "<id>"}`.
+
+- Clients branch on `code`, never on `error`, which is for people and may change.
+- Every response carries an `X-Request-ID` header, and error bodies repeat it as `request_id`. A client MAY send its own `X-Request-ID` (1–64 characters from `A–Z a–z 0–9 . _ -`); anything else is replaced with a generated ID. Include it in bug reports: it is on every server log line for that request.
+- 5xx bodies never include the underlying cause; it is only logged.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | Malformed body or parameter. When one field is at fault, `details: {field, rule}`, where `field` is the JSON path (e.g. `version.size`) and `rule` the failed check (e.g. `required`, `uuid`, `type`) |
+| 400 | `invalid_name` | Name rule violation (§1) |
+| 400 | `invalid_parent` | A version parent doesn't belong to the file |
+| 400 | `invalid_target` | Operation not allowed on this item (e.g. moving the root) |
+| 400 | `missing_device_id` | Mutation without `X-Device-ID` |
+| 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry), `invalid_token` or `missing_token` (log in again). Has a `WWW-Authenticate: Bearer` header |
+| 403 | `forbidden` | The caller's library role is too low (e.g. a reader attempting a write) |
+| 403 | `device_revoked` / `device_not_owned` | Bad `X-Device-ID` |
+| 404 | `not_found` | Also returned for items in libraries the caller can't access, and for unknown routes |
+| 405 | `method_not_allowed` | Known route, wrong method. Has an `Allow` header |
+| 409 | `name_conflict` | `details: {existing_type, existing_id}` |
+| 409 | `email_taken` | Registration with an email already in use |
+| 409 | `id_conflict` | Client ID reused with a different body |
+| 409 | `cycle` | Moving a directory into its own subtree |
+| 409 | `parent_deleted` | Target parent is a tombstone |
+| 409 | `file_deleted` | New version on a deleted file |
+| 410 | `cursor_expired` | Events after the cursor were pruned |
+| 412 | `precondition_failed` | `If-Match` mismatch; `details.current` = current resource |
+| 413 | `payload_too_large` | Body exceeds the limit (1 MiB for Phase 1 JSON); `details.limit_bytes` |
+| 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP |
+| 500 | `internal_error` | Server bug or outage; safe to retry idempotent requests (§6) |
+
+## 8. Limits (defaults, exposed at `GET /meta/protocol`)
+
+| Limit | Default |
+|---|---|
+| Events per page | 500 (max 1000) |
+| Directories per `/sync/tree` call | 100 |
+| Entries per tree node page | 5000 |
+| `event_replay_threshold` (K) | 5000 |
+| Event retention | 10 000 events or 30 days per library, whichever keeps more |
+| Version parents | 32 |
+| JSON request body | 1 MiB |
+| Login / register attempts per client IP | burst of 10, then 10 per minute |
+
+## 9. Compatibility
+
+- `/api/v1` changes are additive only: new optional request fields, new response fields, new event types and new error codes.
+- Clients MUST ignore unknown response fields and unknown event types (§3.2).
+- A change to the hash encoding is a new `merkle_scheme`, advertised in `/meta/protocol`. It never changes `v1` silently.
+- Phase 2 adds `content_state` and upload/commit endpoints to versions. Phase 1 clients keep working because metadata-only versions are reported as `committed`.

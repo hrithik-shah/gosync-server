@@ -1,0 +1,1338 @@
+openapi: 3.0.3
+info:
+  title: gosync API
+  version: 1.0.0-phase1
+  description: |
+    Contract for the gosync sync server, **Phase 1 (metadata-only sync)**.
+
+    Sync semantics that a schema can't express (version-DAG rules, event
+    application, Merkle hash encoding, client sync loop) are specified in
+    [PROTOCOL.md](./PROTOCOL.md). Both documents are normative.
+
+    Conventions:
+    - All IDs are UUIDs. **Clients generate IDs** for new directories, files and
+      versions; retrying a create with the same ID and body is a no-op that
+      returns `200` instead of `201`.
+    - Every mutation under `/libraries/{library_id}` requires `X-Device-ID` and
+      returns the event sequence number (`seq`) it produced.
+    - Hashes are lowercase hex SHA-256 (64 chars).
+    - Names are NFC-normalized UTF-8, 1–255 bytes, and must not contain `/` or
+      NUL or equal `.` or `..`. Names are case-sensitive on the server.
+    - Optimistic concurrency: resources expose `updated_seq`; send it back as
+      `If-Match: "<updated_seq>"` to make a rename/move/delete conditional.
+    - Errors share one body (`Error`); clients branch on `code`. Every response
+      has an `X-Request-ID` header. Any route may also answer `405
+      method_not_allowed`, `413 payload_too_large` (JSON bodies over 1 MiB) or
+      `500 internal_error`; see PROTOCOL.md §7.
+servers:
+  - url: /api/v1
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: auth
+  - name: devices
+  - name: libraries
+  - name: directories
+  - name: files
+  - name: versions
+  - name: sync
+
+paths:
+  # ───────────────────────────── auth ─────────────────────────────
+  /auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      security: []
+      summary: Create a user (and their default library)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RegisterResponse' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409':
+          description: '`email_taken`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refresh
+      security: []
+      summary: Rotate a refresh token
+      description: The presented refresh token is revoked and a new pair is issued.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '204': { description: Refresh token revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ───────────────────────────── devices ─────────────────────────────
+  /devices:
+    post:
+      tags: [devices]
+      operationId: createDevice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDeviceRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+        '200':
+          description: Idempotent replay (same `id` and body)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/IdConflict' }
+    get:
+      tags: [devices]
+      operationId: listDevices
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: '#/components/schemas/Device' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /devices/{device_id}:
+    parameters:
+      - $ref: '#/components/parameters/DeviceIdPath'
+    get:
+      tags: [devices]
+      operationId: getDevice
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [devices]
+      operationId: revokeDevice
+      description: Revokes the device. Later requests carrying its `X-Device-ID` get `403 device_revoked`.
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /devices/{device_id}/sync-state:
+    parameters:
+      - $ref: '#/components/parameters/DeviceIdPath'
+    put:
+      tags: [devices]
+      operationId: ackSyncState
+      summary: Report how far this device has applied a library
+      description: Used for monitoring stale devices. Never holds back event pruning.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceSyncState' }
+      responses:
+        '204': { description: Recorded }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── libraries ─────────────────────────────
+  /libraries:
+    get:
+      tags: [libraries]
+      operationId: listLibraries
+      description: Phase 1 returns the caller's single default library. Creation arrives in Phase 5.2.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [libraries]
+                properties:
+                  libraries:
+                    type: array
+                    items: { $ref: '#/components/schemas/Library' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /libraries/{library_id}:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    get:
+      tags: [libraries]
+      operationId: getLibrary
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Library' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── directories ─────────────────────────────
+  /libraries/{library_id}/directories:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    post:
+      tags: [directories]
+      operationId: createDirectory
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDirectoryRequest' }
+      responses:
+        '201':
+          description: Created. Emits `dir_created`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectoryMutation' }
+        '200':
+          description: Idempotent replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectoryMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /libraries/{library_id}/directories/{directory_id}:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/DirectoryId'
+    get:
+      tags: [directories]
+      operationId: getDirectory
+      description: The root directory's ID is `Library.root_directory_id`. Deleted directories are returned with `deleted_at` set.
+      responses:
+        '200':
+          description: OK
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Directory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [directories]
+      operationId: updateDirectory
+      summary: Rename and/or move
+      description: |
+        Emits `dir_renamed` and/or `dir_moved` (rename first when both change).
+        Moving a directory into itself or a descendant returns `409 cycle`.
+        The root directory can't be renamed or moved (`400 invalid_target`).
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateItemRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectoryMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+    delete:
+      tags: [directories]
+      operationId: deleteDirectory
+      description: |
+        Tombstones the directory and its whole subtree. Emits one `dir_deleted`
+        (descendants get no events of their own). Deleting an already-deleted
+        directory returns 200 with the original `seq`.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectoryMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+
+  /libraries/{library_id}/directories/{directory_id}/restore:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/DirectoryId'
+    post:
+      tags: [directories]
+      operationId: restoreDirectory
+      description: |
+        Restores the directory and the subtree that was deleted with it. Emits `dir_restored`.
+        Optionally restore to a different parent or name, which is required if the
+        original parent is deleted (`409 parent_deleted`) or the name is taken (`409 name_conflict`).
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RestoreRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectoryMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /libraries/{library_id}/directories/{directory_id}/children:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/DirectoryId'
+    get:
+      tags: [directories]
+      operationId: listChildren
+      description: Lists direct children, ordered by name (byte order). For sync, prefer `POST /sync/tree`.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+        - name: include_deleted
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries, next_cursor]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/ChildEntry' }
+                  next_cursor:
+                    type: string
+                    nullable: true
+                    description: Opaque. `null` when there are no more entries.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── files ─────────────────────────────
+  /libraries/{library_id}/files:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    post:
+      tags: [files]
+      operationId: createFile
+      description: Creates a file and its first version (no parents). Emits `file_created`.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateFileRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileMutation' }
+        '200':
+          description: Idempotent replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /libraries/{library_id}/files/{file_id}:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+    get:
+      tags: [files]
+      operationId: getFile
+      responses:
+        '200':
+          description: OK
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/File' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [files]
+      operationId: updateFile
+      summary: Rename and/or move
+      description: Emits `file_renamed` and/or `file_moved`. Never creates a version.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateItemRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+    delete:
+      tags: [files]
+      operationId: deleteFile
+      description: Tombstones the file. Emits `file_deleted`. Idempotent.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileMutation' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+
+  /libraries/{library_id}/files/{file_id}/restore:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+    post:
+      tags: [files]
+      operationId: restoreFile
+      description: Emits `file_restored`. Same parent/name rules as directory restore.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RestoreRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # ───────────────────────────── versions ─────────────────────────────
+  /libraries/{library_id}/files/{file_id}/versions:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+    post:
+      tags: [versions]
+      operationId: createVersion
+      summary: Add a version to the file's DAG
+      description: |
+        Applies `heads := (heads − parent_version_ids) ∪ {id}` (PROTOCOL.md §2).
+        - One parent that is the only head → fast-forward.
+        - Parent that is no longer a head → fork; the file becomes conflicted.
+        - Several parents → merge.
+
+        Emits `version_created`. Not allowed on a deleted file (`409 file_deleted`).
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVersionRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VersionMutation' }
+        '200':
+          description: Idempotent replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VersionMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [versions]
+      operationId: listVersions
+      description: All versions of the file (the full DAG), newest first.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [versions, heads, next_cursor]
+                properties:
+                  versions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Version' }
+                  heads:
+                    type: array
+                    items: { $ref: '#/components/schemas/UUID' }
+                  next_cursor:
+                    type: string
+                    nullable: true
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /libraries/{library_id}/files/{file_id}/versions/{version_id}:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+      - $ref: '#/components/parameters/VersionId'
+    get:
+      tags: [versions]
+      operationId: getVersion
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Version' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── sync ─────────────────────────────
+  /libraries/{library_id}/sync/plan:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    post:
+      tags: [sync]
+      operationId: syncPlan
+      summary: Decide how the client should catch up
+      description: See PROTOCOL.md §4 for the decision table.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SyncPlanRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SyncPlanResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /libraries/{library_id}/sync/events:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    get:
+      tags: [sync]
+      operationId: listEvents
+      summary: Page through events after a cursor, in seq order
+      parameters:
+        - name: after
+          in: query
+          required: true
+          description: Last seq the client has applied (0 for none).
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410':
+          description: '`cursor_expired`: events after `after` were pruned. Do a Merkle sync.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /libraries/{library_id}/sync/tree:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    post:
+      tags: [sync]
+      operationId: syncTree
+      summary: Fetch Merkle nodes for a batch of directories
+      description: |
+        Returns each requested directory's hash and live entries, read in one
+        consistent snapshot at `head_seq`. Large directories are paged with
+        `entries_cursor`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SyncTreeRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SyncTreeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /libraries/{library_id}/sync/watch:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    get:
+      tags: [sync]
+      operationId: watch
+      summary: Server-Sent Events stream of head_seq changes
+      description: |
+        `text/event-stream`. On connect the server sends the current head, then one
+        message whenever `head_seq` advances (several changes may be coalesced).
+        A `: ping` comment is sent every 25 s. The stream carries no event data;
+        clients pull with `GET /sync/events`.
+
+        ```
+        event: head
+        data: {"head_seq": 1042}
+        ```
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /meta/protocol:
+    get:
+      tags: [sync]
+      operationId: getProtocol
+      security: []
+      summary: Protocol constants clients must agree with
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProtocolInfo' }
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  headers:
+    ETag:
+      description: '`"<updated_seq>"`. Send back as `If-Match`.'
+      schema: { type: string, example: '"1042"' }
+
+  parameters:
+    LibraryId:
+      name: library_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/UUID' }
+    DirectoryId:
+      name: directory_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/UUID' }
+    FileId:
+      name: file_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/UUID' }
+    VersionId:
+      name: version_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/UUID' }
+    DeviceIdPath:
+      name: device_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/UUID' }
+    DeviceIdHeader:
+      name: X-Device-ID
+      in: header
+      required: true
+      description: The caller's registered, non-revoked device. Recorded as the event's origin.
+      schema: { $ref: '#/components/schemas/UUID' }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: '`"<updated_seq>"` last seen by the client. Mismatch → `412 precondition_failed`.'
+      schema: { type: string, example: '"1042"' }
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor from a previous page.
+      schema: { type: string }
+
+  responses:
+    BadRequest:
+      description: '`invalid_request` (with `details.field` and `details.rule` when one field is at fault), `invalid_name`, `invalid_target`, `invalid_parent`, `missing_device_id`'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: '`unauthorized`; `details.reason` is `token_expired` (refresh and retry), `invalid_token` or `missing_token`'
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, example: 'Bearer realm="gosync"' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: '`device_revoked`, `device_not_owned`, or `forbidden` (library role too low for this action)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: '`not_found` (also returned for resources in libraries the caller cannot access)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: |
+        - `name_conflict`: a live item already has this name in the target directory; `details` = `{existing_type, existing_id}`
+        - `id_conflict`: the client-supplied ID exists with a different body
+        - `cycle`: move would put a directory inside itself
+        - `parent_deleted`: target parent is a tombstone
+        - `file_deleted`: new version on a deleted file
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    IdConflict:
+      description: '`id_conflict`'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: '`rate_limited`'
+      headers:
+        Retry-After:
+          description: Seconds until a retry can succeed.
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionFailed:
+      description: '`precondition_failed`; `details.current` holds the current resource'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    UUID:
+      type: string
+      format: uuid
+    Hash:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+      description: Lowercase hex SHA-256.
+    Seq:
+      type: integer
+      format: int64
+      minimum: 0
+      description: Per-library event sequence number. Gap-free and commit-ordered.
+    Name:
+      type: string
+      minLength: 1
+      maxLength: 255
+      description: NFC UTF-8, ≤255 bytes, no `/` or NUL, not `.` or `..`.
+
+    Error:
+      type: object
+      required: [error, code]
+      properties:
+        error:
+          type: string
+          description: Human-readable message.
+        code:
+          type: string
+          description: Machine-readable code (see each response).
+          example: name_conflict
+        details:
+          type: object
+          additionalProperties: true
+          description: Code-specific data, e.g. `{field, rule}` for `invalid_request` or `{reason}` for `unauthorized`.
+        request_id:
+          type: string
+          description: Same as the `X-Request-ID` response header. Quote it in bug reports.
+
+    # auth
+    RegisterRequest:
+      type: object
+      required: [email, password, name]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8 }
+        name: { type: string, minLength: 1, maxLength: 255 }
+    RegisterResponse:
+      type: object
+      required: [id, default_library_id]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        default_library_id: { $ref: '#/components/schemas/UUID' }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+    AuthResponse:
+      type: object
+      required: [access_token, refresh_token, expires_in]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in:
+          type: integer
+          description: Access-token lifetime in seconds.
+
+    # devices
+    CreateDeviceRequest:
+      type: object
+      required: [id, name]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        platform:
+          type: string
+          enum: [macos, ios, web, cli, other]
+    Device:
+      type: object
+      required: [id, name, platform, created_at, last_seen_at, revoked_at, sync_states]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        platform: { type: string, enum: [macos, ios, web, cli, other] }
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        sync_states:
+          type: array
+          items: { $ref: '#/components/schemas/DeviceSyncState' }
+    DeviceSyncState:
+      type: object
+      required: [library_id, acked_seq, root_hash]
+      properties:
+        library_id: { $ref: '#/components/schemas/UUID' }
+        acked_seq: { $ref: '#/components/schemas/Seq' }
+        root_hash: { $ref: '#/components/schemas/Hash' }
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+
+    # libraries
+    Library:
+      type: object
+      required: [id, name, root_directory_id, role, head_seq, min_retained_seq, root_hash, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        root_directory_id: { $ref: '#/components/schemas/UUID' }
+        role: { type: string, enum: [owner, writer, reader] }
+        head_seq: { $ref: '#/components/schemas/Seq' }
+        min_retained_seq:
+          allOf: [{ $ref: '#/components/schemas/Seq' }]
+          description: Oldest seq still stored. Cursors below `min_retained_seq - 1` must Merkle-sync.
+        root_hash: { $ref: '#/components/schemas/Hash' }
+        created_at: { type: string, format: date-time }
+
+    # directories
+    Directory:
+      type: object
+      required: [id, library_id, parent_id, name, merkle_hash, created_at, updated_seq, deleted_at]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        library_id: { $ref: '#/components/schemas/UUID' }
+        parent_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          nullable: true
+          description: '`null` only for the library root.'
+        name:
+          type: string
+          description: Empty string for the library root.
+        merkle_hash: { $ref: '#/components/schemas/Hash' }
+        created_at: { type: string, format: date-time }
+        updated_seq: { $ref: '#/components/schemas/Seq' }
+        deleted_at: { type: string, format: date-time, nullable: true }
+    CreateDirectoryRequest:
+      type: object
+      required: [id, parent_id, name]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { $ref: '#/components/schemas/Name' }
+    UpdateItemRequest:
+      type: object
+      minProperties: 1
+      properties:
+        name: { $ref: '#/components/schemas/Name' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+    RestoreRequest:
+      type: object
+      properties:
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { $ref: '#/components/schemas/Name' }
+    DirectoryMutation:
+      type: object
+      required: [seq, directory]
+      properties:
+        seq:
+          allOf: [{ $ref: '#/components/schemas/Seq' }]
+          description: Highest seq this request produced (or produced originally, for a replay). Never use it as the sync cursor (PROTOCOL.md §3.3).
+        directory: { $ref: '#/components/schemas/Directory' }
+
+    ChildEntry:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [directory, file] }
+        directory: { $ref: '#/components/schemas/Directory' }
+        file: { $ref: '#/components/schemas/File' }
+      description: Exactly one of `directory` / `file` is set, matching `type`.
+
+    # files & versions
+    Version:
+      type: object
+      required: [id, file_id, parent_version_ids, size, content_hash, mtime, device_id, created_at, seq]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        file_id: { $ref: '#/components/schemas/UUID' }
+        parent_version_ids:
+          type: array
+          items: { $ref: '#/components/schemas/UUID' }
+          description: Empty only for the file's first version.
+        size: { type: integer, format: int64, minimum: 0 }
+        content_hash: { $ref: '#/components/schemas/Hash' }
+        mtime:
+          type: string
+          format: date-time
+          description: Client-reported modification time. Informational only.
+        device_id: { $ref: '#/components/schemas/UUID' }
+        created_at: { type: string, format: date-time }
+        seq:
+          allOf: [{ $ref: '#/components/schemas/Seq' }]
+          description: Seq of the event that created this version.
+    NewVersion:
+      type: object
+      required: [id, size, content_hash, mtime]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        size: { type: integer, format: int64, minimum: 0 }
+        content_hash: { $ref: '#/components/schemas/Hash' }
+        mtime: { type: string, format: date-time }
+    File:
+      type: object
+      required: [id, library_id, parent_id, name, heads, conflict, merkle_hash, created_at, updated_seq, deleted_at]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        library_id: { $ref: '#/components/schemas/UUID' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        heads:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Version' }
+          description: Current DAG heads, ordered by version id.
+        conflict:
+          type: boolean
+          description: '`true` when `heads` has more than one entry.'
+        merkle_hash: { $ref: '#/components/schemas/Hash' }
+        created_at: { type: string, format: date-time }
+        updated_seq: { $ref: '#/components/schemas/Seq' }
+        deleted_at: { type: string, format: date-time, nullable: true }
+    CreateFileRequest:
+      type: object
+      required: [id, parent_id, name, version]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { $ref: '#/components/schemas/Name' }
+        version: { $ref: '#/components/schemas/NewVersion' }
+    CreateVersionRequest:
+      allOf:
+        - $ref: '#/components/schemas/NewVersion'
+        - type: object
+          required: [parent_version_ids]
+          properties:
+            parent_version_ids:
+              type: array
+              minItems: 1
+              maxItems: 32
+              uniqueItems: true
+              items: { $ref: '#/components/schemas/UUID' }
+              description: Versions of this file the new content was derived from.
+    FileMutation:
+      type: object
+      required: [seq, file]
+      properties:
+        seq:
+          allOf: [{ $ref: '#/components/schemas/Seq' }]
+          description: Highest seq this request produced. Never use it as the sync cursor (PROTOCOL.md §3.3).
+        file: { $ref: '#/components/schemas/File' }
+    VersionMutation:
+      type: object
+      required: [seq, version, file]
+      properties:
+        seq:
+          allOf: [{ $ref: '#/components/schemas/Seq' }]
+          description: Seq of the version_created event. Never use it as the sync cursor (PROTOCOL.md §3.3).
+        version: { $ref: '#/components/schemas/Version' }
+        file:
+          allOf: [{ $ref: '#/components/schemas/File' }]
+          description: The file after the head update (check `conflict`).
+
+    # sync
+    SyncPlanRequest:
+      type: object
+      required: [cursor_seq, root_hash]
+      properties:
+        cursor_seq:
+          allOf: [{ $ref: '#/components/schemas/Seq' }]
+          description: Last seq the client applied (0 for a fresh client).
+        root_hash:
+          allOf: [{ $ref: '#/components/schemas/Hash' }]
+          description: Client's computed root hash, or the empty-directory hash for a fresh client.
+    SyncPlanResponse:
+      type: object
+      required: [mode, head_seq, root_hash, min_retained_seq]
+      properties:
+        mode:
+          type: string
+          enum: [up_to_date, events, merkle]
+        head_seq: { $ref: '#/components/schemas/Seq' }
+        root_hash: { $ref: '#/components/schemas/Hash' }
+        min_retained_seq: { $ref: '#/components/schemas/Seq' }
+
+    EventPage:
+      type: object
+      required: [events, has_more, head_seq]
+      properties:
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/Event' }
+        has_more: { type: boolean }
+        head_seq: { $ref: '#/components/schemas/Seq' }
+
+    Event:
+      type: object
+      required: [seq, type, device_id, occurred_at, payload]
+      properties:
+        seq: { $ref: '#/components/schemas/Seq' }
+        type:
+          type: string
+          enum:
+            - dir_created
+            - dir_renamed
+            - dir_moved
+            - dir_deleted
+            - dir_restored
+            - file_created
+            - file_renamed
+            - file_moved
+            - file_deleted
+            - file_restored
+            - version_created
+          description: |
+            Clients must ignore event types they don't recognize (and then
+            Merkle-sync the affected subtree if they need it). New types may be added
+            without a major version bump.
+        device_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          nullable: true
+          description: Origin device; `null` for server-originated events (e.g. purge).
+        occurred_at: { type: string, format: date-time }
+        payload:
+          description: Shape is determined by `type`.
+          oneOf:
+            - $ref: '#/components/schemas/DirCreatedPayload'
+            - $ref: '#/components/schemas/DirRenamedPayload'
+            - $ref: '#/components/schemas/DirMovedPayload'
+            - $ref: '#/components/schemas/DirDeletedPayload'
+            - $ref: '#/components/schemas/DirRestoredPayload'
+            - $ref: '#/components/schemas/FileCreatedPayload'
+            - $ref: '#/components/schemas/FileRenamedPayload'
+            - $ref: '#/components/schemas/FileMovedPayload'
+            - $ref: '#/components/schemas/FileDeletedPayload'
+            - $ref: '#/components/schemas/FileRestoredPayload'
+            - $ref: '#/components/schemas/VersionCreatedPayload'
+
+    DirCreatedPayload:
+      type: object
+      required: [dir_id, parent_id, name]
+      properties:
+        dir_id: { $ref: '#/components/schemas/UUID' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+    DirRenamedPayload:
+      type: object
+      required: [dir_id, old_name, new_name]
+      properties:
+        dir_id: { $ref: '#/components/schemas/UUID' }
+        old_name: { type: string }
+        new_name: { type: string }
+    DirMovedPayload:
+      type: object
+      required: [dir_id, old_parent_id, new_parent_id]
+      properties:
+        dir_id: { $ref: '#/components/schemas/UUID' }
+        old_parent_id: { $ref: '#/components/schemas/UUID' }
+        new_parent_id: { $ref: '#/components/schemas/UUID' }
+    DirDeletedPayload:
+      type: object
+      required: [dir_id]
+      properties:
+        dir_id: { $ref: '#/components/schemas/UUID' }
+    DirRestoredPayload:
+      type: object
+      required: [dir_id, parent_id, name]
+      properties:
+        dir_id: { $ref: '#/components/schemas/UUID' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+      description: The subtree is not inlined; fetch it with `POST /sync/tree` starting at `dir_id`.
+    FileCreatedPayload:
+      type: object
+      required: [file_id, parent_id, name, version]
+      properties:
+        file_id: { $ref: '#/components/schemas/UUID' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        version: { $ref: '#/components/schemas/Version' }
+    FileRenamedPayload:
+      type: object
+      required: [file_id, old_name, new_name]
+      properties:
+        file_id: { $ref: '#/components/schemas/UUID' }
+        old_name: { type: string }
+        new_name: { type: string }
+    FileMovedPayload:
+      type: object
+      required: [file_id, old_parent_id, new_parent_id]
+      properties:
+        file_id: { $ref: '#/components/schemas/UUID' }
+        old_parent_id: { $ref: '#/components/schemas/UUID' }
+        new_parent_id: { $ref: '#/components/schemas/UUID' }
+    FileDeletedPayload:
+      type: object
+      required: [file_id]
+      properties:
+        file_id: { $ref: '#/components/schemas/UUID' }
+    FileRestoredPayload:
+      type: object
+      required: [file_id, parent_id, name, heads]
+      properties:
+        file_id: { $ref: '#/components/schemas/UUID' }
+        parent_id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        heads:
+          type: array
+          items: { $ref: '#/components/schemas/Version' }
+    VersionCreatedPayload:
+      type: object
+      required: [file_id, version, heads, conflict]
+      properties:
+        file_id: { $ref: '#/components/schemas/UUID' }
+        version: { $ref: '#/components/schemas/Version' }
+        heads:
+          type: array
+          items: { $ref: '#/components/schemas/UUID' }
+          description: Full head set after this event.
+        conflict: { type: boolean }
+
+    SyncTreeRequest:
+      type: object
+      required: [directories]
+      properties:
+        directories:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            required: [id]
+            properties:
+              id: { $ref: '#/components/schemas/UUID' }
+              entries_cursor:
+                type: string
+                description: From a previous response's `next_entries_cursor` for this directory.
+    SyncTreeResponse:
+      type: object
+      required: [head_seq, directories]
+      properties:
+        head_seq:
+          allOf: [{ $ref: '#/components/schemas/Seq' }]
+          description: All nodes in this response are consistent as of this seq.
+        directories:
+          type: array
+          items: { $ref: '#/components/schemas/TreeNode' }
+    TreeNode:
+      type: object
+      required: [id, hash, deleted, entries, next_entries_cursor]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        hash: { $ref: '#/components/schemas/Hash' }
+        deleted:
+          type: boolean
+          description: '`true` if the directory is now a tombstone; `entries` is then empty.'
+        entries:
+          type: array
+          description: Live children, ordered by id bytes (the hashing order). At most 5000 per page.
+          items: { $ref: '#/components/schemas/TreeEntry' }
+        next_entries_cursor:
+          type: string
+          nullable: true
+    TreeEntry:
+      type: object
+      required: [type, id, name, hash]
+      properties:
+        type: { type: string, enum: [directory, file] }
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        hash: { $ref: '#/components/schemas/Hash' }
+        heads:
+          type: array
+          items: { $ref: '#/components/schemas/Version' }
+          description: Present for files only.
+
+    ProtocolInfo:
+      type: object
+      required: [api_version, merkle_scheme, empty_directory_hash, max_event_page, max_tree_batch, event_replay_threshold]
+      properties:
+        api_version: { type: string, example: '1' }
+        merkle_scheme: { type: string, example: gosync-merkle-v1 }
+        empty_directory_hash: { $ref: '#/components/schemas/Hash' }
+        max_event_page: { type: integer, example: 1000 }
+        max_tree_batch: { type: integer, example: 100 }
+        event_replay_threshold:
+          type: integer
+          description: K in PROTOCOL.md §4. If more events than this are pending, the plan says `merkle`.
+          example: 5000

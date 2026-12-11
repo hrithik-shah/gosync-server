@@ -1,0 +1,83 @@
+{
+  "cases": [
+    {
+      "entries": [],
+      "expected": "093f931703155bc6bf1c13039ffdb49856410b2b359c93cab8e52059073ecef9",
+      "kind": "directory",
+      "name": "empty_directory"
+    },
+    {
+      "content": {
+        "00000000-0000-4000-8000-000000000001": "hello\n"
+      },
+      "expected": "3e5736a336927a041d91063559e9f725d37ee3fb3e202f6b91b5433deade5efe",
+      "heads": [
+        {
+          "version_id": "00000000-0000-4000-8000-000000000001",
+          "content_hash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        }
+      ],
+      "kind": "file",
+      "name": "file_single_head"
+    },
+    {
+      "content": {
+        "00000000-0000-4000-8000-000000000002": "world\n",
+        "00000000-0000-4000-8000-000000000003": "hello world\n"
+      },
+      "expected": "11aad1f3a02f1dae27ac684f6f2fad353dd2896150e730996308b990ad4e2632",
+      "heads": [
+        {
+          "version_id": "00000000-0000-4000-8000-000000000003",
+          "content_hash": "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447"
+        },
+        {
+          "version_id": "00000000-0000-4000-8000-000000000002",
+          "content_hash": "e258d248fda94c63753607f7c4494ee0fcbe92f1a76bfdac795c9d84101eb317"
+        }
+      ],
+      "kind": "file",
+      "name": "file_two_heads_conflict"
+    },
+    {
+      "entries": [
+        {
+          "kind": "file",
+          "id": "00000000-0000-4000-8000-0000000000a2",
+          "name": "notes.txt",
+          "hash": "11aad1f3a02f1dae27ac684f6f2fad353dd2896150e730996308b990ad4e2632"
+        },
+        {
+          "kind": "directory",
+          "id": "00000000-0000-4000-8000-0000000000d2",
+          "name": "empty",
+          "hash": "093f931703155bc6bf1c13039ffdb49856410b2b359c93cab8e52059073ecef9"
+        }
+      ],
+      "expected": "9361beb17732dfac36916e61ee9b5ca7af25ab2cb677a536491a5f104ad99ba1",
+      "kind": "directory",
+      "name": "directory_with_file_and_subdir"
+    },
+    {
+      "entries": [
+        {
+          "kind": "directory",
+          "id": "00000000-0000-4000-8000-0000000000d1",
+          "name": "Docs",
+          "hash": "9361beb17732dfac36916e61ee9b5ca7af25ab2cb677a536491a5f104ad99ba1"
+        },
+        {
+          "kind": "file",
+          "id": "00000000-0000-4000-8000-0000000000a1",
+          "name": "héllo.txt",
+          "hash": "3e5736a336927a041d91063559e9f725d37ee3fb3e202f6b91b5433deade5efe"
+        }
+      ],
+      "expected": "b80a5d729956e346727a604f95ddff95e68ef9b05d2526eac58a169a9800470b",
+      "kind": "directory",
+      "name": "root_with_unicode_name"
+    }
+  ],
+  "notes": "Content hashes are SHA-256 of the literal strings shown. Names are NFC UTF-8. Entries are listed in arbitrary order on purpose; implementations must sort by id bytes.",
+  "scheme": "gosync-merkle-v1"
+}
