@@ -6,6 +6,7 @@ type libraryControllers struct {
 	library   *controller.LibraryController
 	directory *controller.DirectoryController
 	file      *controller.FileController
+	star      *controller.StarController
 	sync      *controller.SyncController
 	content   *controller.ContentController
 }
@@ -40,11 +41,19 @@ func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWri
 		lib.Get("/files/{file_id}/versions", c.file.ListVersions)
 		lib.Get("/files/{file_id}/versions/{version_id}", c.file.GetVersion)
 
+		// Stars are the caller's own bookmarks, not library data: readers
+		// can star too, and starring writes no event, so needs no device.
+		lib.Put("/directories/{directory_id}/star", c.star.StarDirectory)
+		lib.Delete("/directories/{directory_id}/star", c.star.UnstarDirectory)
+		lib.Put("/files/{file_id}/star", c.star.StarFile)
+		lib.Delete("/files/{file_id}/star", c.star.UnstarFile)
+
 		upload := lib.With(requireWriter)
 		upload.Post("/blobs/missing", c.content.Missing)
 		upload.With(uploadLimit).Put("/blobs/{hash}", c.content.Upload)
 		lib.Get("/files/{file_id}/content", c.content.DownloadFile)
 		lib.Get("/files/{file_id}/versions/{version_id}/content", c.content.DownloadVersion)
+		lib.Post("/files/{file_id}/versions/{version_id}/download-link", c.content.CreateDownloadLink)
 
 		// Sync only reads: readers can sync too, and need no device.
 		lib.Post("/sync/plan", c.sync.Plan)

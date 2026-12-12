@@ -1,9 +1,9 @@
 openapi: 3.0.3
 info:
   title: gosync API
-  version: 1.0.0-phase2
+  version: 1.0.0-phase3
   description: |
-    Contract for the gosync sync server, **Phase 2 (full file content)**.
+    Contract for the gosync sync server, **Phase 3 (browser support)**.
 
     Sync semantics that a schema can't express (version-DAG rules, event
     application, Merkle hash encoding, client sync loop) are specified in
@@ -28,6 +28,11 @@ info:
       method_not_allowed`, `413 payload_too_large` (JSON bodies over 1 MiB) or
       `500 internal_error`; see PROTOCOL.md §7.
     - Uploads and downloads that make no progress for 60 seconds are cut off.
+    - JSON request bodies must be sent as `Content-Type: application/json`;
+      anything else is `400 invalid_request` (`details.rule: media_type`).
+    - Browsers can keep their refresh token in an HttpOnly session cookie
+      instead of handling it (`refresh_in_cookie`), and download through
+      short-lived links (PROTOCOL.md §11.1, §10.3).
 servers:
   - url: /api/v1
 
@@ -44,6 +49,8 @@ tags:
   - name: content
     description: File content, stored once per SHA-256 (PROTOCOL.md §10)
   - name: sync
+  - name: stars
+    description: Each user's own starred files and directories (PROTOCOL.md §12)
 
 paths:
   # ───────────────────────────── auth ─────────────────────────────
@@ -84,7 +91,11 @@ paths:
             schema: { $ref: '#/components/schemas/LoginRequest' }
       responses:
         '200':
-          description: OK
+          description: |
+            OK. With `refresh_in_cookie`, the refresh token is set in the
+            session cookie and left out of the body.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
@@ -102,6 +113,10 @@ paths:
         The presented refresh token is revoked and a new pair is issued. Each refresh
         token works once: presenting one that was already rotated is treated as theft,
         every refresh token of the user is revoked, and the user must log in again.
+
+        Without `refresh_token` in the body, the session cookie's is used, and the
+        new one is set in the cookie instead of returned (PROTOCOL.md §11.1). A
+        rejected cookie is cleared.
       requestBody:
         required: true
         content:
@@ -110,6 +125,8 @@ paths:
       responses:
         '200':
           description: OK
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
@@ -121,14 +138,20 @@ paths:
     post:
       tags: [auth]
       operationId: logout
-      description: Revokes the given refresh token. Idempotent; an unknown or already revoked token also gets `204`.
+      description: |
+        Revokes the given refresh token, or without one the session cookie's, and
+        clears the cookie. Idempotent; an unknown or already revoked token also gets
+        `204`.
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/RefreshRequest' }
       responses:
-        '204': { description: Refresh token revoked }
+        '204':
+          description: Refresh token revoked
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   # ───────────────────────────── devices ─────────────────────────────
@@ -798,6 +821,145 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '416': { $ref: '#/components/responses/RangeNotSatisfiable' }
 
+  /libraries/{library_id}/files/{file_id}/versions/{version_id}/download-link:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+      - $ref: '#/components/parameters/VersionId'
+    post:
+      tags: [content]
+      operationId: createDownloadLink
+      summary: Get a short-lived link to one version's content
+      description: |
+        For browsers, which can't add an `Authorization` header to a download.
+        The link works without one until `expires_at`, for the same reads as
+        `downloadVersion`, and only while the caller can still read the library
+        (PROTOCOL.md §10.3). Readers may create links.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DownloadLink' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /downloads/{token}:
+    parameters:
+      - name: token
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [content]
+      operationId: downloadByLink
+      summary: Download through a download link
+      description: |
+        The token authorizes the request; send no `Authorization` header. Answers
+        like `downloadVersion`, with `Cache-Control: private, no-store` and
+        `Referrer-Policy: no-referrer`, since the URL is a credential. An expired
+        link is `401` with `details.reason: token_expired`.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfRange'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200': { $ref: '#/components/responses/Content' }
+        '206': { $ref: '#/components/responses/PartialContent' }
+        '304': { $ref: '#/components/responses/NotModified' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '416': { $ref: '#/components/responses/RangeNotSatisfiable' }
+
+  # ───────────────────────────── stars ─────────────────────────────
+  /stars:
+    get:
+      tags: [stars]
+      operationId: listStars
+      description: |
+        The caller's starred files and directories, newest first, in the libraries they're
+        a member of. Stars on deleted items are left out until the item is restored.
+      parameters:
+        - name: library_id
+          in: query
+          required: false
+          description: Only stars in this library.
+          schema: { $ref: '#/components/schemas/UUID' }
+        - $ref: '#/components/parameters/Cursor'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stars, next_cursor]
+                properties:
+                  stars:
+                    type: array
+                    items: { $ref: '#/components/schemas/Star' }
+                  next_cursor:
+                    type: string
+                    nullable: true
+                    description: Opaque. `null` when there are no more stars.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /libraries/{library_id}/directories/{directory_id}/star:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/DirectoryId'
+    put:
+      tags: [stars]
+      operationId: starDirectory
+      description: |
+        Stars the directory for the caller. Idempotent. Stars are personal: this emits no
+        event and needs no `X-Device-ID`, and readers can star too.
+      responses:
+        '204': { description: Starred }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [stars]
+      operationId: unstarDirectory
+      description: Removes the caller's star. Idempotent, so `204` even if it wasn't starred.
+      responses:
+        '204': { description: Not starred }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /libraries/{library_id}/files/{file_id}/star:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+    put:
+      tags: [stars]
+      operationId: starFile
+      description: |
+        Stars the file for the caller. Idempotent. Stars are personal: this emits no
+        event and needs no `X-Device-ID`, and readers can star too.
+      responses:
+        '204': { description: Starred }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [stars]
+      operationId: unstarFile
+      description: Removes the caller's star. Idempotent, so `204` even if it wasn't starred.
+      responses:
+        '204': { description: Not starred }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   # ───────────────────────────── sync ─────────────────────────────
   /libraries/{library_id}/sync/plan:
     parameters:
@@ -930,6 +1092,12 @@ components:
     ETag:
       description: '`"<updated_seq>"`. Send back as `If-Match`.'
       schema: { type: string, example: '"1042"' }
+    SessionCookie:
+      description: |
+        Only for browser sessions (PROTOCOL.md §11.1): sets or clears
+        `gosync_refresh`, HttpOnly, SameSite=Strict, Path=/api/v1/auth, and
+        Secure unless the server runs with COOKIE_SECURE=false.
+      schema: { type: string }
 
   parameters:
     LibraryId:
@@ -1150,17 +1318,26 @@ components:
       properties:
         email: { type: string, format: email }
         password: { type: string }
+        refresh_in_cookie:
+          type: boolean
+          default: false
+          description: |
+            For browsers: put the refresh token in the HttpOnly session cookie
+            instead of the response body (PROTOCOL.md §11.1).
     RefreshRequest:
       type: object
-      required: [refresh_token]
       properties:
-        refresh_token: { type: string }
+        refresh_token:
+          type: string
+          description: Omit to use the session cookie's refresh token.
     AuthResponse:
       type: object
-      required: [access_token, refresh_token, expires_in]
+      required: [access_token, expires_in]
       properties:
         access_token: { type: string }
-        refresh_token: { type: string }
+        refresh_token:
+          type: string
+          description: Absent when the refresh token went in the session cookie.
         expires_in:
           type: integer
           description: Access-token lifetime in seconds.
@@ -1281,6 +1458,30 @@ components:
         file: { $ref: '#/components/schemas/File' }
       description: Exactly one of `directory` / `file` is set, matching `type`.
 
+    # stars
+    Star:
+      type: object
+      required: [library_id, type, path, starred_at]
+      properties:
+        library_id: { $ref: '#/components/schemas/UUID' }
+        type: { type: string, enum: [directory, file] }
+        directory: { $ref: '#/components/schemas/Directory' }
+        file: { $ref: '#/components/schemas/File' }
+        path:
+          type: array
+          items: { $ref: '#/components/schemas/PathEntry' }
+          description: |
+            Where the item is: the directories from the library's root down to the item's
+            parent. The root comes first, with an empty name. Empty for the root itself.
+        starred_at: { type: string, format: date-time }
+      description: Exactly one of `directory` / `file` is set, matching `type`.
+    PathEntry:
+      type: object
+      required: [id, name]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+
     # files & versions
     Version:
       type: object
@@ -1320,6 +1521,14 @@ components:
           allOf: [{ $ref: '#/components/schemas/Hash' }]
           description: SHA-256 of the file's bytes, uploaded to this library first (PROTOCOL.md §10).
         mtime: { type: string, format: date-time }
+    DownloadLink:
+      type: object
+      required: [url, expires_at]
+      properties:
+        url:
+          type: string
+          description: Path under the API's origin, e.g. `/api/v1/downloads/<token>`.
+        expires_at: { type: string, format: date-time }
     Blob:
       type: object
       required: [hash, size]

@@ -3,6 +3,7 @@ package middleware
 import (
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -27,13 +28,24 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 			}
 			logger.LogAttrs(r.Context(), level, "request",
 				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
+				slog.String("path", loggedPath(r.URL.Path)),
 				slog.Int("status", status),
 				slog.Int("bytes", ww.BytesWritten()),
 				slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
 				slog.String("request_id", RequestID(r.Context())),
-				slog.String("remote", r.RemoteAddr),
+				slog.String("remote", ClientIP(r)),
 			)
 		})
 	}
+}
+
+// downloadPrefix starts download links, whose path is a bearer token.
+const downloadPrefix = "/api/v1/downloads/"
+
+// loggedPath keeps download-link tokens out of the logs.
+func loggedPath(p string) string {
+	if strings.HasPrefix(p, downloadPrefix) && len(p) > len(downloadPrefix) {
+		return downloadPrefix + "[redacted]"
+	}
+	return p
 }

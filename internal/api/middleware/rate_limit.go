@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -14,31 +13,22 @@ import (
 // answers 429 rate_limited with Retry-After.
 //
 // It is meant for unauthenticated endpoints such as login, where it slows
-// password guessing. The client IP is r.RemoteAddr: X-Forwarded-For is
-// not trusted, because any client can set it. Behind a reverse proxy every
-// client shares the proxy's IP, so add a trusted real-IP step before this
-// middleware when deploying that way.
+// password guessing. The client IP comes from ClientIP: the connection's
+// address, or behind a proxy listed in TRUSTED_PROXIES, the address that
+// proxy saw (see RealIP).
 //
 // State is in memory and per process.
 func RateLimitByIP(burst, perMinute int) func(http.Handler) http.Handler {
 	l := newLimiter(float64(burst), float64(perMinute)/60, time.Now)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if ok, wait := l.allow(clientIP(r)); !ok {
+			if ok, wait := l.allow(ClientIP(r)); !ok {
 				WriteError(w, r, apperror.RateLimited(wait))
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
-}
-
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 type bucket struct {

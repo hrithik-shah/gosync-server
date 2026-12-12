@@ -46,6 +46,10 @@ type Config struct {
 	blobGCGrace    time.Duration
 	blobGCInterval time.Duration
 
+	cookieSecure    bool
+	downloadLinkTTL time.Duration
+	trustedProxies  []string // IPs, CIDR ranges or hostnames
+
 	postgresHost     string
 	postgresPort     string
 	postgresUser     string
@@ -82,6 +86,12 @@ func (c Config) MaxFileSize() int64            { return c.maxFileSize }
 func (c Config) LibraryQuota() int64           { return c.libraryQuota }
 func (c Config) BlobGCGrace() time.Duration    { return c.blobGCGrace }
 func (c Config) BlobGCInterval() time.Duration { return c.blobGCInterval }
+
+// CookieSecure sets the Secure flag on the browser session cookie. Only
+// turn it off to serve browsers over plain HTTP other than localhost.
+func (c Config) CookieSecure() bool             { return c.cookieSecure }
+func (c Config) DownloadLinkTTL() time.Duration { return c.downloadLinkTTL }
+func (c Config) TrustedProxies() []string       { return c.trustedProxies }
 
 func (c Config) PostgresHost() string     { return c.postgresHost }
 func (c Config) PostgresPort() string     { return c.postgresPort }
@@ -191,6 +201,25 @@ func Load() error {
 		return err
 	}
 
+	if v := os.Getenv("COOKIE_SECURE"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("COOKIE_SECURE must be true or false, got %q", v)
+		}
+		cfg.cookieSecure = b
+	}
+	if err := dur("DOWNLOAD_LINK_TTL", &cfg.downloadLinkTTL); err != nil {
+		return err
+	}
+	if v := os.Getenv("TRUSTED_PROXIES"); v != "" {
+		cfg.trustedProxies = nil
+		for _, e := range strings.Split(v, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				cfg.trustedProxies = append(cfg.trustedProxies, e)
+			}
+		}
+	}
+
 	str("POSTGRES_HOST", &cfg.postgresHost)
 	str("POSTGRES_PORT", &cfg.postgresPort)
 	str("POSTGRES_USER", &cfg.postgresUser)
@@ -219,6 +248,9 @@ func (c Config) ValidateForServer() error {
 	}
 	if c.accessTokenTimeout <= 0 || c.refreshTokenTimeout <= 0 {
 		return errors.New("ACCESS_TOKEN_TIMEOUT and REFRESH_TOKEN_TIMEOUT must be positive")
+	}
+	if c.refreshTokenTimeout <= c.accessTokenTimeout {
+		return errors.New("REFRESH_TOKEN_TIMEOUT must be longer than ACCESS_TOKEN_TIMEOUT")
 	}
 	if _, err := ParseLogLevel(c.logLevel); err != nil {
 		return err
@@ -249,6 +281,9 @@ func (c Config) ValidateForServer() error {
 	}
 	if c.blobGCGrace <= 0 || c.blobGCInterval <= 0 {
 		return errors.New("BLOB_GC_GRACE and BLOB_GC_INTERVAL must be positive")
+	}
+	if c.downloadLinkTTL <= 0 || c.downloadLinkTTL > 24*time.Hour {
+		return errors.New("DOWNLOAD_LINK_TTL must be positive and at most 24h")
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func validConfig() Config {
@@ -22,6 +23,7 @@ func TestValidateForServer(t *testing.T) {
 	}{
 		{"empty JWT secret", func(c *Config) { c.jwtSecret = "" }},
 		{"zero access TTL", func(c *Config) { c.accessTokenTimeout = 0 }},
+		{"refresh TTL no longer than access TTL", func(c *Config) { c.refreshTokenTimeout = c.accessTokenTimeout }},
 		{"bad log level", func(c *Config) { c.logLevel = "loud" }},
 		{"bad log format", func(c *Config) { c.logFormat = "xml" }},
 		{"unknown storage backend", func(c *Config) { c.storageBackend = "ftp" }},
@@ -34,6 +36,8 @@ func TestValidateForServer(t *testing.T) {
 		{"zero max file size", func(c *Config) { c.maxFileSize = 0 }},
 		{"negative quota", func(c *Config) { c.libraryQuota = -1 }},
 		{"zero blob GC grace", func(c *Config) { c.blobGCGrace = 0 }},
+		{"zero download link TTL", func(c *Config) { c.downloadLinkTTL = 0 }},
+		{"download links valid for days", func(c *Config) { c.downloadLinkTTL = 72 * time.Hour }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -74,5 +78,47 @@ func TestParseSize(t *testing.T) {
 		if got, err := ParseSize(in); err == nil {
 			t.Errorf("ParseSize(%q) = %d, want an error", in, got)
 		}
+	}
+}
+
+func TestLoadBrowserSettings(t *testing.T) {
+	t.Setenv("COOKIE_SECURE", "false")
+	t.Setenv("DOWNLOAD_LINK_TTL", "5m")
+	t.Setenv("TRUSTED_PROXIES", " web, 10.0.0.0/8 ,,")
+	if err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	c := Get()
+	if c.CookieSecure() || c.DownloadLinkTTL() != 5*time.Minute {
+		t.Errorf("cookie secure %v, link TTL %v", c.CookieSecure(), c.DownloadLinkTTL())
+	}
+	if got := strings.Join(c.TrustedProxies(), "|"); got != "web|10.0.0.0/8" {
+		t.Errorf("trusted proxies = %q", got)
+	}
+
+	t.Setenv("COOKIE_SECURE", "sometimes")
+	if err := Load(); err == nil {
+		t.Error("accepted COOKIE_SECURE=sometimes")
+	}
+}
+
+func TestBrowserDefaults(t *testing.T) {
+	if !Defaults.CookieSecure() || Defaults.DownloadLinkTTL() != 10*time.Minute || len(Defaults.TrustedProxies()) != 0 {
+		t.Errorf("defaults: secure %v, TTL %v, proxies %v", Defaults.CookieSecure(), Defaults.DownloadLinkTTL(), Defaults.TrustedProxies())
+	}
+}
+
+func TestTokenLifetimes(t *testing.T) {
+	if Defaults.AccessTokenTimeout() != 3*time.Hour || Defaults.RefreshTokenTimeout() != 7*24*time.Hour {
+		t.Errorf("defaults: access %v, refresh %v; want 3h and 7d", Defaults.AccessTokenTimeout(), Defaults.RefreshTokenTimeout())
+	}
+
+	t.Setenv("ACCESS_TOKEN_TIMEOUT", "90m")
+	t.Setenv("REFRESH_TOKEN_TIMEOUT", "30d")
+	if err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	if c := Get(); c.AccessTokenTimeout() != 90*time.Minute || c.RefreshTokenTimeout() != 30*24*time.Hour {
+		t.Errorf("from env: access %v, refresh %v; want 90m and 30d", c.AccessTokenTimeout(), c.RefreshTokenTimeout())
 	}
 }

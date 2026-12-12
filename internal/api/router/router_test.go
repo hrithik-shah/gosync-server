@@ -430,3 +430,36 @@ func TestAuthRateLimit(t *testing.T) {
 		t.Errorf("meta/protocol = %d after auth limit, want 200", resp.Status)
 	}
 }
+
+// Refresh has its own limit: password attempts can't use it up (a browser
+// refreshes on every page load), and floods of refreshes are still cut off.
+func TestRefreshRateLimit(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(d *router.Deps) {
+		d.AuthRateLimitBurst, d.AuthRateLimitPerMinute = 2, 1
+		d.RefreshRateLimitBurst, d.RefreshRateLimitPerMinute = 3, 1
+	})
+	u := e.signUp(t, "erin@example.com") // uses up the login budget
+
+	login := testutil.Request{Method: "POST", Path: "/auth/login",
+		Body: map[string]string{"email": "nobody@example.com", "password": "whatever"}}
+	e.api.Do(login).Expect(t, 429, "rate_limited")
+
+	refresh := func(token string) *testutil.Response {
+		return e.api.Do(testutil.Request{Method: "POST", Path: "/auth/refresh",
+			Body: map[string]string{"refresh_token": token}})
+	}
+	token := u.Refresh
+	for range 3 {
+		resp := refresh(token)
+		resp.Expect(t, 200, "")
+		var rotated payload.AuthResponse
+		resp.JSON(t, &rotated)
+		token = rotated.RefreshToken
+	}
+	resp := refresh(token)
+	resp.Expect(t, 429, "rate_limited")
+	if resp.Header.Get("Retry-After") == "" {
+		t.Error("missing Retry-After header")
+	}
+}

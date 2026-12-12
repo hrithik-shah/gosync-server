@@ -1,4 +1,4 @@
--- Phase 0 schema. See DEVELOPMENT_PLAN.md §0.1 and api/PROTOCOL.md §1.
+-- Phase 0 schema. See DEVELOPMENT_PLAN.md §0.1 (in the gosync repo) and api/PROTOCOL.md §1.
 --
 -- A library is the unit of sync: it owns one root directory, one event
 -- sequence (event_seq) and one Merkle root (its root directory's hash).

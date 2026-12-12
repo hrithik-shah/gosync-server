@@ -8,8 +8,8 @@ var Defaults = Config{
 	logLevel:    "info",
 	logFormat:   "text",
 
-	accessTokenTimeout:  time.Minute * 15,    // 15m
-	refreshTokenTimeout: time.Hour * 24 * 14, // 14d
+	accessTokenTimeout:  time.Hour * 3,      // 3h
+	refreshTokenTimeout: time.Hour * 24 * 7, // 7d
 
 	eventRetentionCount: 10_000,
 	eventRetentionAge:   30 * 24 * time.Hour,
@@ -23,6 +23,9 @@ var Defaults = Config{
 	libraryQuota:   0,        // unlimited
 	blobGCGrace:    24 * time.Hour,
 	blobGCInterval: time.Hour,
+
+	cookieSecure:    true,
+	downloadLinkTTL: 10 * time.Minute,
 
 	postgresHost:    "localhost",
 	postgresPort:    "5432",

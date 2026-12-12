@@ -20,16 +20,21 @@ type RegisterResponse struct {
 type LoginRequest struct {
 	Email    string `json:"email" validate:"required,email"`
 	Password string `json:"password" validate:"required"`
+	// RefreshInCookie asks for the refresh token in the browser session
+	// cookie instead of the body (api/PROTOCOL.md §11.1).
+	RefreshInCookie bool `json:"refresh_in_cookie"`
 }
 
+// RefreshRequest is the body of refresh and logout. Without a
+// refresh_token, the session cookie's is used.
 type RefreshRequest struct {
-	RefreshToken string `json:"refresh_token" validate:"required"`
+	RefreshToken string `json:"refresh_token"`
 }
 
 type AuthResponse struct {
 	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"` // seconds
+	RefreshToken string `json:"refresh_token,omitempty"` // absent when it went in the cookie
+	ExpiresIn    int64  `json:"expires_in"`              // seconds
 }
 
 func FromRegistration(r dto.Registration) RegisterResponse {

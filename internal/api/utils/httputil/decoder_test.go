@@ -40,6 +40,7 @@ func TestDecodeAndValidate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", "application/json")
 			var dst createFile
 			err := DecodeAndValidate(req, &dst)
 
@@ -68,9 +69,38 @@ func TestDecodeAndValidate(t *testing.T) {
 
 func TestDecodeAndValidateNonStructIsInternal(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`"x"`))
+	req.Header.Set("Content-Type", "application/json")
 	var s string
 	var ae *apperror.AppError
 	if err := DecodeAndValidate(req, &s); !errors.As(err, &ae) || ae.Status != http.StatusInternalServerError {
 		t.Errorf("err = %v, want a 500 for a handler bug", err)
+	}
+}
+
+func TestDecodeAndValidateNeedsJSONContentType(t *testing.T) {
+	body := `{"parent_id":"7c2e9f0a-4b1d-4c8e-9a6f-2d3b5e7f9a1c","name":"a"}`
+	for ct, ok := range map[string]bool{
+		"application/json":                  true,
+		"application/json; charset=utf-8":   true,
+		"Application/JSON":                  true,
+		"":                                  false,
+		"text/plain":                        false,
+		"application/x-www-form-urlencoded": false,
+		"multipart/form-data; boundary=x":   false,
+		"application/jsonp":                 false,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		var dst createFile
+		err := DecodeAndValidate(req, &dst)
+		if ok && err != nil {
+			t.Errorf("%q rejected: %v", ct, err)
+		}
+		var ae *apperror.AppError
+		if !ok && (!errors.As(err, &ae) || ae.Status != http.StatusBadRequest || ae.Details["rule"] != "media_type") {
+			t.Errorf("%q: err = %v, want 400 media_type", ct, err)
+		}
 	}
 }

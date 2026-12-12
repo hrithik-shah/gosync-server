@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"gosync/internal/api/middleware"
 	"gosync/internal/api/router"
 	"gosync/internal/api/service"
 	"gosync/internal/config"
@@ -68,6 +69,18 @@ func run() error {
 	libraries := service.NewLibraryService(db, cfg.LibraryQuota())
 	broker := service.NewBroker()
 	syncSvc := service.NewSyncService(db, broker)
+	trusted, err := middleware.ParseTrustedProxies(cfg.TrustedProxies())
+	if err != nil {
+		return fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
+	trusted.Resolve(ctx, 30*time.Second) // hostnames: container addresses change
+	if len(cfg.TrustedProxies()) > 0 {
+		logger.Info("trusting X-Forwarded-For from proxies", "proxies", cfg.TrustedProxies())
+	}
+	if !cfg.CookieSecure() {
+		logger.Warn("COOKIE_SECURE=false: browser session cookies may be sent over plain HTTP")
+	}
+
 	handler := router.New(router.Deps{
 		DB: db,
 		Auth: service.NewAuthService(db, service.AuthConfig{
@@ -79,10 +92,15 @@ func run() error {
 		Libraries:   libraries,
 		Directories: service.NewDirectoryService(db, broker),
 		Files:       service.NewFileService(db, broker),
+		Stars:       service.NewStarService(db),
 		Sync:        syncSvc,
 		Blobs:       blobs,
 		JWTSecret:   cfg.JWTSecret(),
 		Logger:      logger,
+
+		InsecureCookies: !cfg.CookieSecure(),
+		DownloadLinkTTL: cfg.DownloadLinkTTL(),
+		TrustedProxies:  trusted,
 	})
 
 	go syncSvc.RunPruner(ctx, cfg.EventPruneInterval(), cfg.EventRetentionCount(), cfg.EventRetentionAge())

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -14,17 +15,28 @@ import (
 	"gosync/internal/api/payload"
 	"gosync/internal/api/service"
 	"gosync/internal/api/utils/httputil"
+	"gosync/internal/api/utils/jwtutil"
 	"gosync/internal/config"
 )
 
 // ContentController handles uploads and downloads (api/PROTOCOL.md §10).
 type ContentController struct {
 	blobs *service.BlobService
+	links DownloadLinks
 	idle  time.Duration
 }
 
-func NewContentController(blobs *service.BlobService) *ContentController {
-	return &ContentController{blobs: blobs, idle: config.TransferIdleTimeout}
+// DownloadLinks configures download links (api/PROTOCOL.md §10.3): their
+// tokens are signed with a key derived from Secret, last TTL, and are
+// re-checked against Libraries when used.
+type DownloadLinks struct {
+	Secret    string
+	TTL       time.Duration
+	Libraries middleware.LibraryAuthorizer
+}
+
+func NewContentController(blobs *service.BlobService, links DownloadLinks) *ContentController {
+	return &ContentController{blobs: blobs, links: links, idle: config.TransferIdleTimeout}
 }
 
 // Missing handles POST /libraries/{library_id}/blobs/missing.
@@ -91,6 +103,60 @@ func (c *ContentController) DownloadVersion(w http.ResponseWriter, r *http.Reque
 	}
 	// A version's content never changes.
 	return c.serve(w, r, content, "private, max-age=31536000, immutable")
+}
+
+// CreateDownloadLink handles
+// POST /libraries/{library_id}/files/{file_id}/versions/{version_id}/download-link.
+func (c *ContentController) CreateDownloadLink(w http.ResponseWriter, r *http.Request) error {
+	fileID, err := httputil.ParseUUIDParam(r, "file_id")
+	if err != nil {
+		return err
+	}
+	versionID, err := httputil.ParseUUIDParam(r, "version_id")
+	if err != nil {
+		return err
+	}
+	libraryID := middleware.MustLibraryID(r)
+	if _, err := c.blobs.VersionContent(r.Context(), libraryID, fileID, versionID); err != nil {
+		return err
+	}
+	token, expires, err := jwtutil.EncodeDownload(jwtutil.Download{
+		UserID: middleware.MustUserID(r), LibraryID: libraryID, FileID: fileID, VersionID: versionID,
+	}, c.links.Secret, c.links.TTL)
+	if err != nil {
+		return apperror.Internal("signing a download link", err)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	return httputil.WriteJSON(w, http.StatusOK, payload.DownloadLink{URL: "/api/v1/downloads/" + token, ExpiresAt: expires})
+}
+
+// Download handles GET /downloads/{token}: the link itself authorizes the
+// request, so browsers can download straight to disk. Access to the
+// library is checked again, so a link dies with its user's membership.
+func (c *ContentController) Download(w http.ResponseWriter, r *http.Request) error {
+	d, err := jwtutil.DecodeDownload(chi.URLParam(r, "token"), c.links.Secret)
+	switch {
+	case errors.Is(err, jwtutil.ErrTokenExpired):
+		return apperror.UnauthorizedReason("download link expired", apperror.ReasonTokenExpired)
+	case errors.Is(err, jwtutil.ErrEmptySecret):
+		return apperror.Internal("download links are misconfigured", err)
+	case err != nil:
+		return apperror.UnauthorizedReason("invalid download link", apperror.ReasonInvalidToken)
+	}
+	role, err := c.links.Libraries.LibraryRole(r.Context(), d.UserID, d.LibraryID)
+	if err != nil {
+		return err
+	}
+	if !role.AtLeast(middleware.RoleReader) {
+		return apperror.NotFound("library not found")
+	}
+	content, err := c.blobs.VersionContent(r.Context(), d.LibraryID, d.FileID, d.VersionID)
+	if err != nil {
+		return err
+	}
+	// The URL is a credential: keep it out of caches and Referer headers.
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	return c.serve(w, r, content, "private, no-store")
 }
 
 // serve writes content with http.ServeContent, which implements Range,

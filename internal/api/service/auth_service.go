@@ -187,6 +187,9 @@ func (s *AuthService) Refresh(ctx context.Context, rawToken string) (dto.AuthTok
 
 // Logout revokes one of the user's refresh tokens. Unknown or already
 // revoked tokens are not an error, so logout is idempotent.
+// RefreshTTL is how long a refresh token lasts.
+func (s *AuthService) RefreshTTL() time.Duration { return s.cfg.RefreshTTL }
+
 func (s *AuthService) Logout(ctx context.Context, userID uuid.UUID, rawToken string) error {
 	rt := s.q.RefreshToken
 	_, err := rt.WithContext(ctx).

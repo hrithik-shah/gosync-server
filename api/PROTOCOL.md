@@ -1,4 +1,4 @@
-# gosync Sync Protocol — v1 (Phase 2)
+# gosync Sync Protocol — v1 (Phase 3)
 
 This document and [`openapi.yaml`](./openapi.yaml) together are the contract.
 `openapi.yaml` defines request and response shapes. This document defines the
@@ -234,7 +234,7 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 400 | `invalid_target` | Operation not allowed on this item (e.g. moving the root) |
 | 400 | `missing_device_id` | Mutation without `X-Device-ID` |
 | 400 | `content_mismatch` | Uploaded bytes don't hash to the URL's hash, or their length differs from `Content-Length`. Nothing was stored. `details: {actual_hash, actual_size}` |
-| 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry), `invalid_token` or `missing_token` (log in again), or `invalid_credentials` (login: wrong email or password, never says which). Has a `WWW-Authenticate: Bearer` header |
+| 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry; for a download link, get a new link), `invalid_token` or `missing_token` (log in again), or `invalid_credentials` (login: wrong email or password, never says which). Has a `WWW-Authenticate: Bearer` header |
 | 403 | `forbidden` | The caller's library role is too low (e.g. a reader attempting a write) |
 | 403 | `device_revoked` / `device_not_owned` | Bad `X-Device-ID` |
 | 403 | `quota_exceeded` | The upload would take the library past its quota (§10.5). `details: {quota_bytes, used_bytes}` |
@@ -254,7 +254,7 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 412 | `precondition_failed` | `If-Match` mismatch; `details.current` = current resource |
 | 413 | `payload_too_large` | Body exceeds the limit: 1 MiB for JSON, `max_file_size` for uploads. `details.limit_bytes` |
 | 416 | `range_not_satisfiable` | No requested byte range overlaps the content. Has `Content-Range: bytes */<size>` |
-| 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP |
+| 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP, and refresh separately (§8) |
 | 500 | `internal_error` | Server bug or outage; safe to retry idempotent requests (§6) |
 
 ## 8. Limits (defaults, exposed at `GET /meta/protocol`)
@@ -273,7 +273,9 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | Library quota | Unlimited (`LIBRARY_QUOTA`); each library reports its own as `quota_bytes` |
 | Uploaded content no version uses | Collected after 24 hours (`BLOB_GC_GRACE`) |
 | Upload or download making no progress | Cut off after 60 seconds |
-| Login / register / refresh attempts per client IP | burst of 10, then 10 per minute |
+| Login and register attempts per client IP | burst of 10, then 10 per minute (§11.3) |
+| Refreshes per client IP | burst of 60, then 60 per minute: separate from login's, since browsers refresh on every page load |
+| Download links | Valid for 10 minutes (`DOWNLOAD_LINK_TTL`) |
 
 ## 9. Compatibility
 
@@ -316,6 +318,11 @@ The server stores each distinct content once, however many libraries upload it. 
 - **Ranges** (RFC 9110): `Range: bytes=a-b`, `bytes=a-` and `bytes=-n`, also several at once (answered as `multipart/byteranges`). A range past the end answers `416 range_not_satisfiable`.
 - **Resuming:** send `Range: bytes=<received>-` with `If-Range: "<content_hash>"`. Version content never changes, so this only matters for `/files/{id}/content`, whose head may move between requests. If it did, the server sends the whole new content with `200` instead of a mismatched range.
 - **Caching:** `If-None-Match: "<content_hash>"` answers `304` when unchanged.
+- **Download links**, for browsers, which can't add an `Authorization` header to a download:
+  - `POST /files/{id}/versions/{v}/download-link` returns `{url, expires_at}`. Readers may create links.
+  - `GET <url>` (`/api/v1/downloads/<token>`) needs no `Authorization` header, and answers exactly like the version download above, ranges included. Browsers download it straight to disk at any size.
+  - A link grants one user a read of one version until `expires_at` (`DOWNLOAD_LINK_TTL`, default 10 minutes), and only while that user can still read the library. A download already running when the link expires finishes; resuming it later needs a new link.
+  - The URL is a credential: responses carry `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer`, and the server's logs redact the token. Its signing key is derived from the server's JWT secret, so a link can never pass as an access token, or the reverse.
 
 ### 10.4 Garbage collection
 
@@ -326,3 +333,33 @@ The server stores each distinct content once, however many libraries upload it. 
 ### 10.5 Quotas
 
 A library's `bytes_used` is the total size of the distinct content it holds: each hash counts once per library, however many versions use it. Uploads not yet collected count too. An upload that would take `bytes_used` past `quota_bytes` (when that is non-zero) answers `403 quota_exceeded` and stores nothing.
+
+## 11. Browser clients
+
+### 11.1 Sessions
+
+Native clients keep their refresh token themselves. A browser page can't store one safely, because any script injected into the page could read it. So browsers log in with `"refresh_in_cookie": true`:
+
+- The server sets the refresh token in the `gosync_refresh` cookie and leaves it out of the response body. The cookie is `HttpOnly` (page scripts can't read it), `SameSite=Strict` (no other site's requests carry it), scoped to `Path=/api/v1/auth`, and `Secure` unless the server runs with `COOKIE_SECURE=false`.
+- The access token stays in page memory only. To get a new one, including after a reload, the page calls `POST /auth/refresh` with `{}`: the cookie's token is rotated, and the new one is set in the cookie.
+- `POST /auth/logout` with `{}` revokes the cookie's token and clears the cookie.
+- Refresh tokens are single-use, and presenting one that was already rotated logs the user out everywhere (see `POST /auth/refresh`). Tabs share the cookie, so a page MUST NOT run two refreshes at once: the web client serializes them across tabs with the Web Locks API.
+- Login CSRF: JSON bodies must be sent as `application/json`, which a browser sends cross-site only after a CORS preflight that this API never grants. So another site can't submit a login form here.
+
+### 11.2 Same origin
+
+The web client is served from the same origin as the API: its web server forwards `/api/` to the sync server. So the API needs no CORS, and the session cookie is first-party.
+
+### 11.3 Client addresses behind a proxy
+
+Per-client limits (§8) and logs use the client's IP address. Behind a reverse proxy, every connection comes from the proxy, so the server believes `X-Forwarded-For` from the proxies listed in `TRUSTED_PROXIES` (IPs, CIDR ranges or hostnames, which are re-resolved every 30 seconds). It walks the header from the right, past trusted proxies, and takes the first other address, since anything left of that was written by the client. From any other peer, the header is ignored.
+
+## 12. Stars
+
+A star is one user's bookmark on a file or directory. `PUT …/directories/{id}/star` or `PUT …/files/{id}/star` adds one, `DELETE` on the same path removes it, and `GET /stars` lists them, newest first.
+
+- Stars belong to the user, not the library. Starring emits no event and changes no Merkle hash, so stars aren't part of sync (§4) and other members never see them. They need no `X-Device-ID`, and readers can star too.
+- Clients fetch stars with `GET /stars`, optionally `?library_id=`, and refresh them when they choose. Each star carries the item and its `path`, the directories from the root down to its parent, for showing where it is.
+- Adding a star twice, or removing one that isn't there, succeeds (`204`).
+- A star follows its item through renames and moves. A deleted item's star is kept but left out of `GET /stars`, and comes back if the item is restored.
+- Only stars in libraries the user is still a member of are listed.

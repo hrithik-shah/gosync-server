@@ -111,3 +111,10 @@ type MissingBlobsRequest struct {
 type MissingBlobsResponse struct {
 	Missing []string `json:"missing"`
 }
+
+// DownloadLink is a short-lived URL that downloads one version's content
+// without an Authorization header (api/PROTOCOL.md §10.3).
+type DownloadLink struct {
+	URL       string    `json:"url"`
+	ExpiresAt time.Time `json:"expires_at"`
+}

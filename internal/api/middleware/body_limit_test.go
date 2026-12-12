@@ -25,12 +25,12 @@ func TestLimitBody(t *testing.T) {
 
 	t.Run("declared length over the cap", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(big)))
+		h.ServeHTTP(rec, jsonRequest(strings.NewReader(big)))
 		assertTooLarge(t, rec)
 	})
 
 	t.Run("unknown length over the cap", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/", io.NopCloser(strings.NewReader(big)))
+		req := jsonRequest(io.NopCloser(strings.NewReader(big)))
 		req.ContentLength = -1 // chunked
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -39,7 +39,7 @@ func TestLimitBody(t *testing.T) {
 
 	t.Run("within the cap", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"a"}`)))
+		h.ServeHTTP(rec, jsonRequest(strings.NewReader(`{"name":"a"}`)))
 		if rec.Code != http.StatusOK {
 			t.Errorf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
 		}
@@ -84,4 +84,10 @@ func assertTooLarge(t *testing.T, rec *httptest.ResponseRecorder) {
 	if body := decodeError(t, rec); body.Code != apperror.CodePayloadTooLarge {
 		t.Errorf("code = %q, want payload_too_large", body.Code)
 	}
+}
+
+func jsonRequest(body io.Reader) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/", body)
+	req.Header.Set("Content-Type", "application/json")
+	return req
 }

@@ -11,11 +11,18 @@ const (
 	// progress for this long (PROTOCOL.md §8).
 	TransferIdleTimeout = 60 * time.Second
 
-	// Login, register and refresh are limited per client IP to slow
-	// password guessing: a burst of AuthRateLimitBurst, refilled at
+	// Login and register are limited per client IP to slow password
+	// guessing: a burst of AuthRateLimitBurst, refilled at
 	// AuthRateLimitPerMinute.
 	AuthRateLimitBurst     = 10
 	AuthRateLimitPerMinute = 10
+
+	// Refresh has its own, looser per-IP limit. Refresh tokens can't be
+	// guessed, so this only guards against floods; it must not share
+	// login's budget, because a browser refreshes on every page load and
+	// would otherwise be locked out by ordinary reloads.
+	RefreshRateLimitBurst     = 60
+	RefreshRateLimitPerMinute = 60
 
 	// MinJWTSecretBytes is the recommended minimum HS256 secret length.
 	MinJWTSecretBytes = 32
@@ -45,6 +52,8 @@ const (
 	MaxChildrenPage     = 1000
 	DefaultVersionPage  = 100
 	MaxVersionPage      = 500
+	DefaultStarsPage    = 200
+	MaxStarsPage        = 1000
 
 	// MaxMissingBatch caps the hashes in one POST /blobs/missing.
 	MaxMissingBatch = 1000

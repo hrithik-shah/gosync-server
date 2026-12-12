@@ -71,20 +71,33 @@ type Deps struct {
 	Libraries   *service.LibraryService
 	Directories *service.DirectoryService
 	Files       *service.FileService
+	Stars       *service.StarService
 	Sync        *service.SyncService
 	Blobs       *service.BlobService // file content; also checked by /ready
 
 	JWTSecret string
 	Logger    *slog.Logger
 
+	// InsecureCookies drops the Secure flag from the browser session
+	// cookie (COOKIE_SECURE=false). The zero value is secure.
+	InsecureCookies bool
+	// DownloadLinkTTL is how long download links last; zero means
+	// config's default.
+	DownloadLinkTTL time.Duration
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For names
+	// the client; nil trusts none.
+	TrustedProxies *middleware.TrustedProxies
+
 	// WatchPing is the keep-alive interval of /sync/watch streams; zero
 	// means controller.DefaultWatchPing.
 	WatchPing time.Duration
 
-	// Per-IP limit on login, register and refresh. Zero values mean the
-	// defaults from package config.
-	AuthRateLimitBurst     int
-	AuthRateLimitPerMinute int
+	// Per-IP limits: login and register share one, refresh has its own.
+	// Zero values mean the defaults from package config.
+	AuthRateLimitBurst        int
+	AuthRateLimitPerMinute    int
+	RefreshRateLimitBurst     int
+	RefreshRateLimitPerMinute int
 }
 
 func New(d Deps) http.Handler {
@@ -97,9 +110,19 @@ func New(d Deps) http.Handler {
 	if d.AuthRateLimitPerMinute == 0 {
 		d.AuthRateLimitPerMinute = config.AuthRateLimitPerMinute
 	}
+	if d.RefreshRateLimitBurst == 0 {
+		d.RefreshRateLimitBurst = config.RefreshRateLimitBurst
+	}
+	if d.RefreshRateLimitPerMinute == 0 {
+		d.RefreshRateLimitPerMinute = config.RefreshRateLimitPerMinute
+	}
+	if d.DownloadLinkTTL == 0 {
+		d.DownloadLinkTTL = config.Defaults.DownloadLinkTTL()
+	}
 
 	base := chi.NewRouter()
 	base.Use(middleware.RequestIDMiddleware) // first, so every log line and error body has the ID
+	base.Use(middleware.RealIP(d.TrustedProxies))
 	base.Use(middleware.RequestLogger(d.Logger))
 	base.Use(middleware.Recoverer) // after the logger, so a recovered panic is logged as a 500
 	base.NotFound(middleware.NotFound)
@@ -120,15 +143,19 @@ func New(d Deps) http.Handler {
 
 	requireAuth := middleware.RequireAuth(middleware.JWTVerifier(d.JWTSecret))
 	authRateLimit := middleware.RateLimitByIP(d.AuthRateLimitBurst, d.AuthRateLimitPerMinute)
+	refreshRateLimit := middleware.RateLimitByIP(d.RefreshRateLimitBurst, d.RefreshRateLimitPerMinute)
 
-	authCtrl := controller.NewAuthController(d.Auth)
+	authCtrl := controller.NewAuthController(d.Auth, !d.InsecureCookies)
 	deviceCtrl := controller.NewDeviceController(d.Devices)
 	libraryCtrls := libraryControllers{
 		library:   controller.NewLibraryController(d.Libraries),
 		directory: controller.NewDirectoryController(d.Directories),
 		file:      controller.NewFileController(d.Files),
+		star:      controller.NewStarController(d.Stars),
 		sync:      controller.NewSyncController(d.Sync, d.WatchPing),
-		content:   controller.NewContentController(d.Blobs),
+		content: controller.NewContentController(d.Blobs, controller.DownloadLinks{
+			Secret: d.JWTSecret, TTL: d.DownloadLinkTTL, Libraries: d.Libraries,
+		}),
 	}
 	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize())
 
@@ -136,14 +163,17 @@ func New(d Deps) http.Handler {
 		api.Use(middleware.LimitBody(config.MaxRequestBodyBytes))
 
 		api.Route("/auth", func(sub *AppRouter) {
-			AuthRoutes(sub, authCtrl, requireAuth, authRateLimit)
+			AuthRoutes(sub, authCtrl, requireAuth, authRateLimit, refreshRateLimit)
 		})
 		api.Get("/meta/protocol", metaCtrl.Protocol)
+		// The link's token is the credential (PROTOCOL.md §10.3).
+		api.Get("/downloads/{token}", libraryCtrls.content.Download)
 
 		api.Group(func(sub *AppRouter) {
 			sub.Use(requireAuth)
 
 			sub.Route("/devices", func(s *AppRouter) { DeviceRoutes(s, deviceCtrl) })
+			sub.Get("/stars", libraryCtrls.star.List)
 			sub.Route("/libraries", func(s *AppRouter) {
 				LibraryRoutes(s, libraryCtrls,
 					middleware.RequireLibraryAccess(d.Libraries),

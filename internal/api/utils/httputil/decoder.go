@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -46,9 +47,18 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 //   - 400 invalid_request otherwise, with details.field and details.rule
 //     when a single field is at fault
 //
+// The body must be declared as application/json. Browsers send that type
+// cross-site only after a CORS preflight, which this API never grants, so
+// another site can't post JSON-shaped form data here (login CSRF).
+//
 // Unknown fields are ignored, so newer clients can send fields an older
 // server doesn't know yet (api/PROTOCOL.md §9).
 func DecodeAndValidate(r *http.Request, dst any) error {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		return apperror.BadRequest("Content-Type must be application/json").
+			WithDetail("field", "Content-Type").
+			WithDetail("rule", "media_type")
+	}
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		return decodeError(err)
 	}

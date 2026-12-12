@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Smoke-tests a running server end to end: health, readiness, register,
 # login, device registration, the default library, content upload and
-# download (including a 20 MiB file), and a sync round trip (folder, file,
-# new version, sync plan, events, tree).
+# download (including a 20 MiB file), a sync round trip (folder, file, new
+# version, sync plan, events, tree), and the browser features: cookie
+# sessions and download links.
 #
 #   scripts/smoke.sh [base-url]     (default: http://localhost:${APP_PORT:-8080})
 #
@@ -145,5 +146,40 @@ tree=$(call POST "$lib/sync/tree" 200 "{\"directories\":[{\"id\":\"$root_id\"}]}
 
 plan=$(call POST "$lib/sync/plan" 200 "{\"cursor_seq\":4,\"root_hash\":\"$root_hash\"}" "$access")
 [[ $(jq -r .mode <<<"$plan") == up_to_date ]] || fail "caught-up client should be up to date: $plan"
+
+# ── Phase 3: browser sessions and download links ──
+# A browser session: the refresh token travels only in the cookie.
+headers="$WORK/headers"
+cookie_of() { sed -n 's/^[Ss]et-[Cc]ookie: gosync_refresh=\([^;]*\);.*/\1/p' "$headers" | tr -d '\r'; }
+code=$(curl -sS -D "$headers" -o "$BODY_FILE" -w '%{http_code}' -X POST "$API/auth/login" -H 'Content-Type: application/json' \
+  --data "{\"email\":\"$email\",\"password\":\"$password\",\"refresh_in_cookie\":true}")
+[[ $code == 200 ]] || fail "cookie login: status $code: $(cat "$BODY_FILE")"
+[[ $(jq -r '.refresh_token // "absent"' "$BODY_FILE") == absent ]] || fail "cookie login returned a refresh token in the body"
+grep -qi '^set-cookie: gosync_refresh=.*HttpOnly' "$headers" || fail "session cookie isn't HttpOnly: $(cat "$headers")"
+session=$(cookie_of)
+[[ -n $session ]] || fail "no session cookie"
+code=$(curl -sS -D "$headers" -o "$BODY_FILE" -w '%{http_code}' -X POST "$API/auth/refresh" -H 'Content-Type: application/json' \
+  -H "Cookie: gosync_refresh=$session" --data '{}')
+[[ $code == 200 ]] || fail "cookie refresh: status $code: $(cat "$BODY_FILE")"
+[[ -n $(cookie_of) && $(cookie_of) != "$session" ]] || fail "cookie refresh didn't rotate the session"
+web_access=$(jq -r .access_token "$BODY_FILE")
+
+# A download link works without an Authorization header.
+link=$(call POST "$lib/files/$file_id/versions/$v2/download-link" 200 "" "$web_access")
+url=$(jq -r .url <<<"$link")
+[[ $url == /api/v1/downloads/* ]] || fail "unexpected download link: $link"
+code=$(curl -sS -D "$headers" -o "$WORK/got" -w '%{http_code}' "$BASE$url")
+[[ $code == 200 && $(cat "$WORK/got") == two ]] || fail "download link: status $code, body $(cat "$WORK/got")"
+grep -qi '^referrer-policy: no-referrer' "$headers" || fail "download link response lacks Referrer-Policy"
+
+# Stars are per user and need no device: star the folder and the file,
+# list them, then unstar one.
+DEVICE= call PUT "$lib/directories/$dir_id/star" 204 "" "$web_access" > /dev/null
+DEVICE= call PUT "$lib/files/$file_id/star" 204 "" "$web_access" > /dev/null
+stars=$(call GET "/stars?library_id=$library_id" 200 "" "$web_access")
+[[ $(jq -r '[.stars[] | .type] | join(",")' <<<"$stars") == file,directory ]] || fail "unexpected stars: $stars"
+[[ $(jq -r '.stars[0].path[0].id' <<<"$stars") == "$root_id" ]] || fail "star path doesn't start at the root: $stars"
+DEVICE= call DELETE "$lib/files/$file_id/star" 204 "" "$web_access" > /dev/null
+[[ $(call GET /stars 200 "" "$web_access" | jq '.stars | length') == 1 ]] || fail "unstar didn't stick"
 
 echo "smoke test passed against $BASE"
