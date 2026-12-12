@@ -83,6 +83,8 @@ jobs:
           set_env STORAGE_BACKEND s3
           set_env S3_ENDPOINT http://garage:3900
           set_env S3_REGION garage
+          # Two buckets, so content is spread over a pool (PROTOCOL.md §14.5).
+          set_env S3_BUCKET gosync,gosync-2
           set_env S3_ACCESS_KEY_ID "GK$(openssl rand -hex 12)"
           set_env S3_SECRET_ACCESS_KEY "$(openssl rand -hex 32)"
           set_env GARAGE_RPC_SECRET "$(openssl rand -hex 32)"

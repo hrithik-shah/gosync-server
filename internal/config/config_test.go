@@ -33,6 +33,10 @@ func TestValidateForServer(t *testing.T) {
 		{"s3 endpoint without scheme", func(c *Config) {
 			c.storageBackend, c.s3Endpoint, c.s3Bucket, c.s3AccessKeyID, c.s3SecretAccessKey = "s3", "s3:3900", "b", "k", "s"
 		}},
+		{"s3 bucket listed twice", func(c *Config) {
+			setS3(c, "gosync,gosync-2", "gosync")
+		}},
+		{"s3 bucket with a bad name", func(c *Config) { setS3(c, "gosync,Bad_Bucket", "") }},
 		{"zero max file size", func(c *Config) { c.maxFileSize = 0 }},
 		{"negative quota", func(c *Config) { c.libraryQuota = -1 }},
 		{"zero blob GC grace", func(c *Config) { c.blobGCGrace = 0 }},
@@ -120,5 +124,24 @@ func TestTokenLifetimes(t *testing.T) {
 	}
 	if c := Get(); c.AccessTokenTimeout() != 90*time.Minute || c.RefreshTokenTimeout() != 30*24*time.Hour {
 		t.Errorf("from env: access %v, refresh %v; want 90m and 30d", c.AccessTokenTimeout(), c.RefreshTokenTimeout())
+	}
+}
+
+func setS3(c *Config, buckets, readOnly string) {
+	c.storageBackend, c.s3Endpoint, c.s3AccessKeyID, c.s3SecretAccessKey = "s3", "http://s3:3900", "k", "s"
+	c.s3Bucket, c.s3ReadOnlyBuckets = buckets, readOnly
+}
+
+func TestS3BucketLists(t *testing.T) {
+	c := validConfig()
+	setS3(&c, " gosync , gosync-2,,", "gosync-old")
+	if err := c.ValidateForServer(); err != nil {
+		t.Fatalf("rejected a bucket pool: %v", err)
+	}
+	if got := c.S3Buckets(); len(got) != 2 || got[0] != "gosync" || got[1] != "gosync-2" {
+		t.Errorf("S3Buckets() = %q", got)
+	}
+	if got := c.S3ReadOnlyBuckets(); len(got) != 1 || got[0] != "gosync-old" {
+		t.Errorf("S3ReadOnlyBuckets() = %q", got)
 	}
 }

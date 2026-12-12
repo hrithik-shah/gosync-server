@@ -7,8 +7,8 @@ import (
 )
 
 // Broker fans out "head_seq advanced" notifications to watch streams
-// (GET /sync/watch) in this process. With more than one server instance
-// this becomes Postgres LISTEN/NOTIFY behind the same methods.
+// (GET /sync/watch) in this process. Writes publish here directly, and
+// ListenHeads relays those made on other server instances.
 type Broker struct {
 	mu     sync.Mutex
 	subs   map[uuid.UUID]map[*Subscription]struct{}
@@ -71,6 +71,17 @@ func (b *Broker) Publish(libraryID uuid.UUID, headSeq int64) {
 			}
 		}
 	}
+}
+
+// Libraries lists the libraries someone here is watching.
+func (b *Broker) Libraries() []uuid.UUID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]uuid.UUID, 0, len(b.subs))
+	for id := range b.subs {
+		out = append(out, id)
+	}
+	return out
 }
 
 // Done is closed by Close; watch streams end when it is.

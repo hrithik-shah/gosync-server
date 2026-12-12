@@ -16,6 +16,7 @@ import (
 	"gosync/internal/api/controller"
 	"gosync/internal/api/middleware"
 	"gosync/internal/api/service"
+	"gosync/internal/chunker"
 	"gosync/internal/config"
 )
 
@@ -94,6 +95,9 @@ type Deps struct {
 
 	// Per-IP limits: login and register share one, refresh has its own.
 	// Zero values mean the defaults from package config.
+	// Limits holds the rate limiters' buckets; nil keeps them in memory.
+	// Several server instances must share them (service.RateLimits).
+	Limits                    middleware.Limits
 	AuthRateLimitBurst        int
 	AuthRateLimitPerMinute    int
 	RefreshRateLimitBurst     int
@@ -142,8 +146,11 @@ func New(d Deps) http.Handler {
 	r.Router.Get("/swagger/*", httpSwagger.Handler(httpSwagger.URL("/openapi.yaml")))
 
 	requireAuth := middleware.RequireAuth(middleware.JWTVerifier(d.JWTSecret))
-	authRateLimit := middleware.RateLimitByIP(d.AuthRateLimitBurst, d.AuthRateLimitPerMinute)
-	refreshRateLimit := middleware.RateLimitByIP(d.RefreshRateLimitBurst, d.RefreshRateLimitPerMinute)
+	if d.Limits == nil {
+		d.Limits = middleware.MemoryLimits()
+	}
+	authRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("auth", d.AuthRateLimitBurst, d.AuthRateLimitPerMinute))
+	refreshRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("refresh", d.RefreshRateLimitBurst, d.RefreshRateLimitPerMinute))
 
 	authCtrl := controller.NewAuthController(d.Auth, !d.InsecureCookies)
 	deviceCtrl := controller.NewDeviceController(d.Devices)
@@ -157,7 +164,8 @@ func New(d Deps) http.Handler {
 			Secret: d.JWTSecret, TTL: d.DownloadLinkTTL, Libraries: d.Libraries,
 		}),
 	}
-	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize())
+	minInterval, squashWindow := d.Files.VersionRules()
+	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize(), minInterval, squashWindow)
 
 	r.Route("/api/v1", func(api *AppRouter) {
 		api.Use(middleware.LimitBody(config.MaxRequestBodyBytes))
@@ -179,12 +187,20 @@ func New(d Deps) http.Handler {
 					middleware.RequireLibraryAccess(d.Libraries),
 					middleware.RequireLibraryRole(middleware.RoleWriter),
 					middleware.RequireDevice(d.Devices),
-					middleware.RaiseBodyLimit(d.Blobs.MaxFileSize()))
+					middleware.RaiseBodyLimit(d.Blobs.MaxFileSize()),
+					middleware.RaiseBodyLimit(VersionBodyLimit(d.Blobs.MaxFileSize())))
 			})
 		})
 	})
 
 	return r
+}
+
+// VersionBodyLimit is the body cap for creating a file or version: room
+// for the longest chunk list a file of maxFileSize can have (PROTOCOL.md
+// §13.2), at about 100 bytes of JSON a chunk.
+func VersionBodyLimit(maxFileSize int64) int64 {
+	return max(config.MaxRequestBodyBytes, (maxFileSize/chunker.MinSize+1)*128+64<<10)
 }
 
 // readyHandler reports whether the server can reach the database and

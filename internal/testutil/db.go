@@ -38,6 +38,14 @@ var (
 // can run in parallel and never see each other's rows.
 func NewDB(t testing.TB) *gorm.DB {
 	t.Helper()
+	db, _ := NewDBWithURL(t)
+	return db
+}
+
+// NewDBWithURL is NewDB, also returning the database's URL, for code
+// that opens connections of its own (service.ListenHeads).
+func NewDBWithURL(t testing.TB) (*gorm.DB, string) {
+	t.Helper()
 	raw := os.Getenv(EnvDatabaseURL)
 	if raw == "" {
 		if os.Getenv(EnvRequireDB) != "" {
@@ -82,7 +90,7 @@ func NewDB(t testing.TB) *gorm.DB {
 	if err := database.Migrate(ctx, db); err != nil {
 		t.Fatalf("migrating test database: %v", err)
 	}
-	return db
+	return db, u.String()
 }
 
 func randomHex(n int) string {

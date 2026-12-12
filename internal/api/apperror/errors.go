@@ -43,6 +43,7 @@ const (
 	CodeLengthRequired      Code = "length_required"
 	CodeRangeNotSatisfiable Code = "range_not_satisfiable"
 	CodeCursorExpired       Code = "cursor_expired"
+	CodeVersionSquashed     Code = "version_squashed"
 	CodePrecondition        Code = "precondition_failed"
 	CodePayloadTooLarge     Code = "payload_too_large"
 	CodeRateLimited         Code = "rate_limited"
@@ -211,6 +212,13 @@ func DirectoryDeleted() *AppError {
 func ContentMissing(hashes []string) *AppError {
 	return New(http.StatusConflict, CodeContentMissing, "content not uploaded to this library; upload it, then retry").
 		WithDetail("missing", hashes)
+}
+
+// VersionSquashed: a newer version from the same device replaced this
+// one, and its content is gone (PROTOCOL.md §13.5).
+func VersionSquashed(into uuid.UUID) *AppError {
+	return New(http.StatusGone, CodeVersionSquashed, "this version was replaced by a newer one; fetch the file's current version").
+		WithDetail("squashed_into", into)
 }
 
 // ContentMismatch: uploaded bytes don't match the hash or Content-Length.

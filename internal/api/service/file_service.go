@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,16 +13,37 @@ import (
 
 	"gosync/internal/api/apperror"
 	"gosync/internal/api/dto"
+	"gosync/internal/chunker"
 	"gosync/internal/merkle"
 	"gosync/internal/models"
 )
 
 type FileService struct {
 	store treeStore
+	// minVersionInterval is the least time between two versions of one
+	// file from one device; 0 turns the limit off (PROTOCOL.md §13.6).
+	minVersionInterval time.Duration
+	// maxSquashWindow caps how old a version may be and still be
+	// squashed (PROTOCOL.md §13.5).
+	maxSquashWindow time.Duration
 }
 
+// DefaultMaxSquashWindow is MAX_SQUASH_WINDOW's default.
+const DefaultMaxSquashWindow = 24 * time.Hour
+
 func NewFileService(db *gorm.DB, broker *Broker) *FileService {
-	return &FileService{store: newTreeStore(db, broker)}
+	return &FileService{store: newTreeStore(db, broker), maxSquashWindow: DefaultMaxSquashWindow}
+}
+
+// VersionRules returns MIN_VERSION_INTERVAL and MAX_SQUASH_WINDOW.
+func (s *FileService) VersionRules() (minInterval, maxSquashWindow time.Duration) {
+	return s.minVersionInterval, s.maxSquashWindow
+}
+
+// SetVersionRules sets MIN_VERSION_INTERVAL and MAX_SQUASH_WINDOW. Call
+// it before serving.
+func (s *FileService) SetVersionRules(minInterval, maxSquashWindow time.Duration) {
+	s.minVersionInterval, s.maxSquashWindow = minInterval, maxSquashWindow
 }
 
 // Get returns a file with its heads, tombstones included.
@@ -72,7 +95,8 @@ func (s *FileService) Create(ctx context.Context, libraryID, deviceID uuid.UUID,
 		if err != nil {
 			return apperror.BadRequest("invalid content_hash").WithDetail("field", "version.content_hash")
 		}
-		if err := w.requireContent(in.Version, "version.size"); err != nil {
+		chunks, err := w.requireContent(in.Version, "version.")
+		if err != nil {
 			return err
 		}
 		seq := w.nextSeq()
@@ -89,7 +113,7 @@ func (s *FileService) Create(ctx context.Context, libraryID, deviceID uuid.UUID,
 		if err := w.tx.Create(&file).Error; err != nil {
 			return err
 		}
-		version, err := w.insertVersion(in.ID, in.Version, nil, seq)
+		version, err := w.insertVersion(in.ID, in.Version, nil, chunks, seq)
 		if err != nil {
 			return err
 		}
@@ -343,35 +367,61 @@ func (s *FileService) CreateVersion(ctx context.Context, libraryID, deviceID, fi
 			return err
 		}
 		if v, ok := vs[in.ID]; ok {
-			if v.FileID != fileID || !sameContent(v, in.NewVersionInput) || !slices.Equal(v.ParentVersionIDs, parents) {
-				return apperror.IDConflict("a version with this id already exists with a different body")
-			}
-			out.Seq, out.Version = v.Seq, v
-			return loadFileInto(w, fileID, &out.File)
+			return replayVersion(w, v, fileID, in.NewVersionInput, parents, &out)
 		}
 		if row.DeletedAt != nil {
 			return apperror.FileDeleted()
 		}
 
-		var known int64
-		if err := w.tx.Raw(`SELECT count(*) FROM file_versions WHERE file_id = ? AND id IN ?`, fileID, parents).
-			Scan(&known).Error; err != nil {
-			return err
-		}
-		if known != int64(len(parents)) {
-			return apperror.InvalidParent("parent_version_ids must all be versions of this file").
-				WithDetail("field", "parent_version_ids")
-		}
-		if err := w.requireContent(in.NewVersionInput, "size"); err != nil {
-			return err
-		}
-
-		seq := w.nextSeq()
-		version, err := w.insertVersion(fileID, in.NewVersionInput, parents, seq)
+		named, err := loadVersionRows(w.tx, fileID, parents)
 		if err != nil {
 			return err
 		}
-		if err := w.tx.Exec(`DELETE FROM file_heads WHERE file_id = ? AND version_id IN ?`, fileID, parents).Error; err != nil {
+		if len(named) != len(parents) {
+			return apperror.InvalidParent("parent_version_ids must all be versions of this file").
+				WithDetail("field", "parent_version_ids")
+		}
+		if err := s.checkVersionRate(w, fileID, deviceID); err != nil {
+			return err
+		}
+		chunks, err := w.requireContent(in.NewVersionInput, "")
+		if err != nil {
+			return err
+		}
+
+		// The stored parents name no squashed version: each squashed one
+		// stands for the versions it was derived from (PROTOCOL.md §13.5).
+		var squashed *models.FileVersion
+		if in.Squash {
+			squashed, err = s.squashable(w, fileID, deviceID, named)
+			if err != nil {
+				return err
+			}
+		}
+		stored, err := resolveParents(w.tx, named)
+		if err != nil {
+			return err
+		}
+		if squashed != nil {
+			if stored, err = storedParents(w.tx, squashed.ID); err != nil {
+				return err
+			}
+		}
+
+		seq := w.nextSeq()
+		version, err := w.insertVersion(fileID, in.NewVersionInput, stored, chunks, seq)
+		if err != nil {
+			return err
+		}
+		if squashed != nil {
+			if err := w.squash(squashed.ID, in.ID); err != nil {
+				return err
+			}
+			out.SquashedVersionID = &squashed.ID
+		}
+		// Every ancestor the request names or implies stops being a head.
+		replaced := append(slices.Clone(parents), stored...)
+		if err := w.tx.Exec(`DELETE FROM file_heads WHERE file_id = ? AND version_id IN ?`, fileID, replaced).Error; err != nil {
 			return err
 		}
 		if err := w.tx.Create(&models.FileHead{FileID: fileID, VersionID: in.ID}).Error; err != nil {
@@ -391,7 +441,8 @@ func (s *FileService) CreateVersion(ctx context.Context, libraryID, deviceID, fi
 			return err
 		}
 		if err := w.record(seq, models.EventVersionCreated, eventTarget{fileID: &fileID, versionID: &in.ID},
-			dto.VersionCreatedPayload{FileID: fileID, Version: version, Heads: heads, Conflict: len(heads) > 1}); err != nil {
+			dto.VersionCreatedPayload{FileID: fileID, Version: version, Heads: heads, Conflict: len(heads) > 1,
+				SquashedVersionID: out.SquashedVersionID}); err != nil {
 			return err
 		}
 		w.markDirty(row.ParentID)
@@ -403,28 +454,222 @@ func (s *FileService) CreateVersion(ctx context.Context, libraryID, deviceID, fi
 	return out, created, err
 }
 
-// requireContent checks that the library has uploaded the version's
-// content and that its size matches (PROTOCOL.md §10.1). It runs under
-// the library lock, which garbage collection also takes, so the content
-// can't be collected between this check and the version's insert.
-func (w *libraryTx) requireContent(in dto.NewVersionInput, sizeField string) error {
-	var sizes []int64
-	if err := w.tx.Raw(`
-		SELECT b.size FROM library_blobs lb JOIN blobs b ON b.hash = lb.hash
-		WHERE lb.library_id = ? AND lb.hash = ?`, w.libraryID, in.ContentHash).Scan(&sizes).Error; err != nil {
+// replayVersion answers a create whose version ID already exists. The
+// stored parents are the request's with squashed versions resolved, so
+// the comparison resolves the request's too.
+func replayVersion(w *libraryTx, v dto.Version, fileID uuid.UUID, in dto.NewVersionInput, parents []uuid.UUID, out *dto.VersionMutation) error {
+	conflict := apperror.IDConflict("a version with this id already exists with a different body")
+	if v.FileID != fileID || !sameContent(v, in) {
+		return conflict
+	}
+	named, err := loadVersionRows(w.tx, fileID, parents)
+	if err != nil {
 		return err
 	}
-	if len(sizes) == 0 {
-		return apperror.ContentMissing([]string{in.ContentHash})
+	if len(named) != len(parents) {
+		return conflict
 	}
-	if sizes[0] != in.Size {
-		return apperror.BadRequest("size doesn't match the uploaded content's size").
-			WithDetail("field", sizeField).WithDetail("rule", "content_size")
+	want, err := resolveParents(w.tx, named)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(v.ParentVersionIDs, want) {
+		return conflict
+	}
+	var squashed []uuid.UUID
+	if err := w.tx.Raw(`SELECT id FROM file_versions WHERE squashed_into = ?`, v.ID).Scan(&squashed).Error; err != nil {
+		return err
+	}
+	if len(squashed) > 0 {
+		out.SquashedVersionID = &squashed[0]
+	}
+	out.Seq, out.Version = v.Seq, v
+	return loadFileInto(w, fileID, &out.File)
+}
+
+// loadVersionRows loads those of ids that are versions of fileID.
+func loadVersionRows(db *gorm.DB, fileID uuid.UUID, ids []uuid.UUID) ([]models.FileVersion, error) {
+	var rows []models.FileVersion
+	err := db.Raw(`SELECT * FROM file_versions WHERE file_id = ? AND id IN ?`, fileID, ids).Scan(&rows).Error
+	return rows, err
+}
+
+// storedParents returns a version's parents as stored.
+func storedParents(db *gorm.DB, id uuid.UUID) ([]uuid.UUID, error) {
+	ps := []uuid.UUID{}
+	err := db.Raw(`SELECT parent_id FROM file_version_parents WHERE version_id = ?`, id).Scan(&ps).Error
+	sortIDs(ps)
+	return ps, err
+}
+
+// resolveParents replaces each squashed version among vs with its stored
+// parents. One level is enough: a version can only be squashed while it
+// is a head, and a head is no version's parent, so the parents of a
+// squashed version are never squashed themselves.
+func resolveParents(db *gorm.DB, vs []models.FileVersion) ([]uuid.UUID, error) {
+	out := []uuid.UUID{}
+	for _, v := range vs {
+		if v.SquashedAt == nil {
+			out = append(out, v.ID)
+			continue
+		}
+		ps, err := storedParents(db, v.ID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ps...)
+	}
+	sortIDs(out)
+	return slices.Compact(out), nil
+}
+
+// checkVersionRate refuses a version sooner than minVersionInterval after
+// the same device's previous version of the file (PROTOCOL.md §13.6).
+func (s *FileService) checkVersionRate(w *libraryTx, fileID, deviceID uuid.UUID) error {
+	if s.minVersionInterval <= 0 {
+		return nil
+	}
+	var last []time.Time
+	if err := w.tx.Raw(`
+		SELECT created_at FROM file_versions WHERE file_id = ? AND device_id = ?
+		ORDER BY created_at DESC LIMIT 1`, fileID, deviceID).Scan(&last).Error; err != nil {
+		return err
+	}
+	if len(last) == 0 {
+		return nil
+	}
+	if wait := s.minVersionInterval - w.now.Sub(last[0]); wait > 0 {
+		return apperror.RateLimited(wait).
+			WithDetail("reason", "version_rate").
+			WithDetail("min_interval_ms", s.minVersionInterval.Milliseconds())
 	}
 	return nil
 }
 
-func (w *libraryTx) insertVersion(fileID uuid.UUID, in dto.NewVersionInput, parents []uuid.UUID, seq int64) (dto.Version, error) {
+// squashable returns the version a squash request would replace, or nil
+// when the rules don't allow it, in which case the version is created
+// normally (PROTOCOL.md §13.5): the request names exactly one parent; it
+// is a current head, came from the same device, isn't a merge, and is
+// younger than maxSquashWindow.
+func (s *FileService) squashable(w *libraryTx, fileID, deviceID uuid.UUID, named []models.FileVersion) (*models.FileVersion, error) {
+	if len(named) != 1 {
+		return nil, nil
+	}
+	p := named[0]
+	if p.SquashedAt != nil || p.DeviceID == nil || *p.DeviceID != deviceID || w.now.Sub(p.CreatedAt) > s.maxSquashWindow {
+		return nil, nil
+	}
+	var facts struct {
+		Head    bool
+		Parents int
+	}
+	if err := w.tx.Raw(`
+		SELECT EXISTS (SELECT 1 FROM file_heads WHERE file_id = @f AND version_id = @v) AS head,
+		       (SELECT count(*) FROM file_version_parents WHERE version_id = @v) AS parents`,
+		map[string]any{"f": fileID, "v": p.ID}).Scan(&facts).Error; err != nil {
+		return nil, err
+	}
+	if !facts.Head || facts.Parents > 1 {
+		return nil, nil
+	}
+	return &p, nil
+}
+
+// squash marks old as replaced by into and drops its chunk list, so
+// content only it used is collected (PROTOCOL.md §10.4).
+func (w *libraryTx) squash(old, into uuid.UUID) error {
+	if err := w.tx.Exec(`UPDATE file_versions SET squashed_at = ?, squashed_into = ? WHERE id = ?`, w.now, into, old).Error; err != nil {
+		return err
+	}
+	return w.tx.Exec(`DELETE FROM version_chunks WHERE version_id = ?`, old).Error
+}
+
+// requireContent checks a new version's content and returns its chunk
+// list (PROTOCOL.md §10.1, §13.2): every chunk uploaded to this library,
+// with the size it was uploaded with, and the sizes adding up to the
+// version's. Without a chunk list the content is one chunk, the whole
+// file. It runs under the library lock, which garbage collection also
+// takes, so content can't be collected between this check and the
+// version's insert.
+//
+// field prefixes the names of the request fields in errors.
+func (w *libraryTx) requireContent(in dto.NewVersionInput, field string) ([]dto.ChunkRef, error) {
+	chunks := in.Chunks
+	whole := chunks == nil
+	if whole {
+		chunks = []dto.ChunkRef{{Hash: in.ContentHash, Size: in.Size}}
+	} else {
+		var total int64
+		for _, c := range chunks {
+			total += c.Size
+		}
+		bad := func(rule, msg string) error {
+			return apperror.BadRequest(msg).WithDetail("field", field+"chunks").WithDetail("rule", rule)
+		}
+		switch {
+		case total != in.Size:
+			return nil, bad("chunk_sizes", fmt.Sprintf("chunk sizes add up to %d, not size %d", total, in.Size))
+		case int64(len(chunks)) > maxChunks(in.Size):
+			return nil, bad("chunk_count", fmt.Sprintf("a file of %d bytes has at most %d chunks", in.Size, maxChunks(in.Size)))
+		case len(chunks) == 1 && chunks[0].Hash != in.ContentHash:
+			return nil, bad("chunk_hash", "a single chunk is the whole file: its hash must be content_hash")
+		}
+	}
+
+	distinct := make([]string, 0, len(chunks))
+	seen := make(map[string]bool, len(chunks))
+	for _, c := range chunks {
+		if !seen[c.Hash] {
+			seen[c.Hash] = true
+			distinct = append(distinct, c.Hash)
+		}
+	}
+	var rows []struct {
+		Hash string
+		Size int64
+	}
+	if err := w.tx.Raw(`
+		SELECT b.hash, b.size FROM library_blobs lb JOIN blobs b ON b.hash = lb.hash
+		WHERE lb.library_id = ? AND lb.hash = ANY (?::text[])`, w.libraryID, textArray(distinct)).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	sizes := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		sizes[r.Hash] = r.Size
+	}
+	missing := []string{}
+	for _, h := range distinct {
+		if _, ok := sizes[h]; !ok {
+			missing = append(missing, h)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, apperror.ContentMissing(missing)
+	}
+	for i, c := range chunks {
+		if sizes[c.Hash] == c.Size {
+			continue
+		}
+		name := fmt.Sprintf("%schunks[%d].size", field, i)
+		if whole {
+			name = field + "size"
+		}
+		return nil, apperror.BadRequest("size doesn't match the uploaded content's size").
+			WithDetail("field", name).WithDetail("rule", "content_size")
+	}
+	return chunks, nil
+}
+
+// maxChunks is the most chunks a file of size bytes can have: every chunk
+// but the last is at least chunker.MinSize.
+func maxChunks(size int64) int64 { return size/chunker.MinSize + 1 }
+
+// textArray formats hex strings as a Postgres text[] literal. One array
+// parameter instead of one parameter each keeps long chunk lists under
+// Postgres' 65535-parameter limit.
+func textArray(ss []string) string { return "{" + strings.Join(ss, ",") + "}" }
+
+func (w *libraryTx) insertVersion(fileID uuid.UUID, in dto.NewVersionInput, parents []uuid.UUID, chunks []dto.ChunkRef, seq int64) (dto.Version, error) {
 	v := models.FileVersion{
 		ID:          in.ID,
 		FileID:      fileID,
@@ -435,16 +680,31 @@ func (w *libraryTx) insertVersion(fileID uuid.UUID, in dto.NewVersionInput, pare
 		CreatedAt:   w.now,
 		Seq:         seq,
 	}
+	// A single chunk is the whole file, whose hash the upload checked.
+	// Longer lists wait for the background check (PROTOCOL.md §13.4).
+	if len(chunks) == 1 {
+		ok := true
+		v.VerifiedAt, v.ContentOK = &w.now, &ok
+	}
 	if err := w.tx.Create(&v).Error; err != nil {
 		return dto.Version{}, err
 	}
-	for _, p := range parents {
-		if err := w.tx.Create(&models.FileVersionParent{VersionID: in.ID, ParentID: p}).Error; err != nil {
+	if len(parents) > 0 {
+		rows := make([]models.FileVersionParent, len(parents))
+		for i, p := range parents {
+			rows[i] = models.FileVersionParent{VersionID: in.ID, ParentID: p}
+		}
+		if err := w.tx.Create(&rows).Error; err != nil {
 			return dto.Version{}, err
 		}
 	}
-	// Phase 2 manifests have one chunk: the whole file (PROTOCOL.md §10).
-	if err := w.tx.Create(&models.VersionChunk{VersionID: in.ID, Idx: 0, ChunkHash: in.ContentHash, Start: 0, Size: in.Size}).Error; err != nil {
+	rows := make([]models.VersionChunk, len(chunks))
+	var off int64
+	for i, c := range chunks {
+		rows[i] = models.VersionChunk{VersionID: in.ID, Idx: i, ChunkHash: c.Hash, Start: off, Size: c.Size}
+		off += c.Size
+	}
+	if err := w.tx.CreateInBatches(&rows, 1000).Error; err != nil {
 		return dto.Version{}, err
 	}
 	if parents == nil {
@@ -478,7 +738,8 @@ func (s *FileService) ListVersions(ctx context.Context, libraryID, fileID uuid.U
 		return dto.VersionPage{}, apperror.NotFound("file not found")
 	}
 
-	query, args := `SELECT * FROM file_versions WHERE file_id = @f`, map[string]any{"f": fileID, "limit": limit + 1}
+	// Squashed versions leave the history (PROTOCOL.md §13.5).
+	query, args := `SELECT * FROM file_versions WHERE file_id = @f AND squashed_at IS NULL`, map[string]any{"f": fileID, "limit": limit + 1}
 	if cursor != "" {
 		var c versionCursor
 		if err := decodeCursor(cursor, &c); err != nil {

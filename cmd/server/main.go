@@ -65,6 +65,15 @@ func run() error {
 		return fmt.Errorf("content storage: %w", err)
 	}
 	blobs := service.NewBlobService(db, store, cfg.MaxFileSize(), cfg.LibraryQuota())
+	if pool, ok := store.(*storage.Pool); ok {
+		n, err := blobs.AdoptLegacyKeys(ctx, pool.LegacyPrefix())
+		if err != nil {
+			return fmt.Errorf("recording content's bucket: %w", err)
+		}
+		if n > 0 {
+			slog.Info("recorded the bucket of content stored before bucket pooling", "count", n, "bucket", pool.Legacy())
+		}
+	}
 
 	libraries := service.NewLibraryService(db, cfg.LibraryQuota())
 	broker := service.NewBroker()
@@ -81,6 +90,9 @@ func run() error {
 		logger.Warn("COOKIE_SECURE=false: browser session cookies may be sent over plain HTTP")
 	}
 
+	files := service.NewFileService(db, broker)
+	files.SetVersionRules(cfg.MinVersionInterval(), cfg.MaxSquashWindow())
+
 	handler := router.New(router.Deps{
 		DB: db,
 		Auth: service.NewAuthService(db, service.AuthConfig{
@@ -91,10 +103,11 @@ func run() error {
 		Devices:     service.NewDeviceService(db, libraries),
 		Libraries:   libraries,
 		Directories: service.NewDirectoryService(db, broker),
-		Files:       service.NewFileService(db, broker),
+		Files:       files,
 		Stars:       service.NewStarService(db),
 		Sync:        syncSvc,
 		Blobs:       blobs,
+		Limits:      service.NewRateLimits(db),
 		JWTSecret:   cfg.JWTSecret(),
 		Logger:      logger,
 
@@ -103,8 +116,10 @@ func run() error {
 		TrustedProxies:  trusted,
 	})
 
+	go service.ListenHeads(ctx, cfg.DatabaseURL(), db, broker)
 	go syncSvc.RunPruner(ctx, cfg.EventPruneInterval(), cfg.EventRetentionCount(), cfg.EventRetentionAge())
 	go blobs.RunGC(ctx, cfg.BlobGCInterval(), cfg.BlobGCGrace())
+	go blobs.RunVerifier(ctx, cfg.ContentVerifyInterval(), cfg.ContentVerifyRate())
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port(),
@@ -159,18 +174,36 @@ func newLogger(cfg config.Config) (*slog.Logger, error) {
 	return slog.New(slog.NewTextHandler(os.Stdout, opts)), nil
 }
 
-// newStorage opens the configured content storage.
+// newStorage opens the configured content storage: one local directory,
+// or a pool of S3 buckets (PROTOCOL.md §14.5).
 func newStorage(cfg config.Config) (storage.Storage, error) {
 	if cfg.StorageBackend() == "s3" {
-		slog.Info("content storage: s3", "endpoint", cfg.S3Endpoint(), "bucket", cfg.S3Bucket())
-		return storage.NewS3(storage.S3Config{
-			Endpoint:        cfg.S3Endpoint(),
-			Region:          cfg.S3Region(),
-			Bucket:          cfg.S3Bucket(),
-			AccessKeyID:     cfg.S3AccessKeyID(),
-			SecretAccessKey: cfg.S3SecretAccessKey(),
-			Prefix:          cfg.S3Prefix(),
-		})
+		slog.Info("content storage: s3", "endpoint", cfg.S3Endpoint(),
+			"buckets", cfg.S3Buckets(), "read_only_buckets", cfg.S3ReadOnlyBuckets())
+		var members []storage.Member
+		add := func(bucket string, writable bool) error {
+			s, err := storage.NewS3(storage.S3Config{
+				Endpoint:        cfg.S3Endpoint(),
+				Region:          cfg.S3Region(),
+				Bucket:          bucket,
+				AccessKeyID:     cfg.S3AccessKeyID(),
+				SecretAccessKey: cfg.S3SecretAccessKey(),
+				Prefix:          cfg.S3Prefix(),
+			})
+			members = append(members, storage.Member{Name: bucket, Store: s, Writable: writable})
+			return err
+		}
+		for _, b := range cfg.S3Buckets() {
+			if err := add(b, true); err != nil {
+				return nil, err
+			}
+		}
+		for _, b := range cfg.S3ReadOnlyBuckets() {
+			if err := add(b, false); err != nil {
+				return nil, err
+			}
+		}
+		return storage.NewPool(members)
 	}
 	slog.Info("content storage: local", "dir", cfg.StorageDir())
 	return storage.NewLocal(cfg.StorageDir())

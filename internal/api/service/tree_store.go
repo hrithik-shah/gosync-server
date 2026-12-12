@@ -83,13 +83,18 @@ func (s treeStore) write(ctx context.Context, libraryID uuid.UUID, deviceID *uui
 			}
 		}
 		if w.seq != w.start {
-			return tx.Exec(`UPDATE libraries SET event_seq = ? WHERE id = ?`, w.seq, libraryID).Error
+			if err := tx.Exec(`UPDATE libraries SET event_seq = ? WHERE id = ?`, w.seq, libraryID).Error; err != nil {
+				return err
+			}
+			return notifyHead(tx, libraryID, w.seq)
 		}
 		return nil
 	})
 	if err != nil {
 		return wrapWriteError(err)
 	}
+	// This instance's watchers hear at once; other instances' through
+	// the notification sent on commit (ListenHeads).
 	if w.seq != w.start && s.broker != nil {
 		s.broker.Publish(libraryID, w.seq)
 	}
@@ -469,6 +474,7 @@ func versionsToDTO(db *gorm.DB, rows []models.FileVersion) (map[uuid.UUID]dto.Ve
 			DeviceID:         v.DeviceID,
 			CreatedAt:        v.CreatedAt.UTC(),
 			Seq:              v.Seq,
+			SquashedInto:     v.SquashedInto,
 		}
 	}
 	return out, nil

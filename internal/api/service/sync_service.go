@@ -260,25 +260,29 @@ func (s *SyncService) PruneEvents(ctx context.Context, keepCount int64, keepAge 
 	for _, lib := range libraries {
 		err := db.Transaction(func(tx *gorm.DB) error {
 			// The library lock keeps pruning from interleaving with a
-			// writer or another instance's pruner.
+			// writer or another instance's pruner. SKIP LOCKED: a busy
+			// library waits for the next round rather than making writers
+			// queue behind pruning, or pruners behind each other.
 			var head []int64
-			if err := tx.Raw(`SELECT event_seq FROM libraries WHERE id = ? FOR UPDATE`, lib).Scan(&head).Error; err != nil || len(head) == 0 {
+			if err := tx.Raw(`SELECT event_seq FROM libraries WHERE id = ? FOR UPDATE SKIP LOCKED`, lib).Scan(&head).Error; err != nil || len(head) == 0 {
 				return err
 			}
-			var cutoff []*int64
-			if err := tx.Raw(`SELECT max(seq) FROM events WHERE library_id = ? AND seq <= ? AND created_at < ?`,
+			// Nothing to prune (0) when another instance's pruner got
+			// here first: libraries are picked before they're locked.
+			var cutoff int64
+			if err := tx.Raw(`SELECT coalesce(max(seq), 0) FROM events WHERE library_id = ? AND seq <= ? AND created_at < ?`,
 				lib, head[0]-keepCount, cutoffTime).Scan(&cutoff).Error; err != nil {
 				return err
 			}
-			if len(cutoff) == 0 || cutoff[0] == nil {
+			if cutoff == 0 {
 				return nil
 			}
-			res := tx.Exec(`DELETE FROM events WHERE library_id = ? AND seq <= ?`, lib, *cutoff[0])
+			res := tx.Exec(`DELETE FROM events WHERE library_id = ? AND seq <= ?`, lib, cutoff)
 			if res.Error != nil {
 				return res.Error
 			}
 			total += res.RowsAffected
-			return tx.Exec(`UPDATE libraries SET min_retained_seq = ? WHERE id = ?`, *cutoff[0]+1, lib).Error
+			return tx.Exec(`UPDATE libraries SET min_retained_seq = ? WHERE id = ?`, cutoff+1, lib).Error
 		})
 		if err != nil {
 			return total, err

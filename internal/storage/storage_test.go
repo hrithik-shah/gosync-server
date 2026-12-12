@@ -43,7 +43,16 @@ func backends(t *testing.T) map[string]storage.Storage {
 		t.Fatal(err)
 	}
 
-	all := map[string]storage.Storage{"local": local, "fake s3": fakeS3}
+	other, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := storage.NewPool([]storage.Member{{Name: "first", Store: fakeS3, Writable: true}, {Name: "second", Store: other, Writable: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	all := map[string]storage.Storage{"local": local, "fake s3": fakeS3, "pool": pool}
 	if ep := os.Getenv("GOSYNC_TEST_S3_ENDPOINT"); ep != "" {
 		real, err := storage.NewS3(storage.S3Config{
 			Endpoint: ep, Region: envOr("GOSYNC_TEST_S3_REGION", "garage"), Bucket: os.Getenv("GOSYNC_TEST_S3_BUCKET"),

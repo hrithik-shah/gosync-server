@@ -1,8 +1,9 @@
 #!/bin/sh
 # Prepares the Garage of the compose "garage" profile for gosync, through
 # its admin API: gives the node its storage role, imports the S3 key in
-# S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY, creates S3_BUCKET and lets the
-# key use it. Safe to run on every start: it skips what is already done.
+# S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY, creates every bucket named in
+# S3_BUCKET and S3_READONLY_BUCKETS (comma-separated) and lets the key use
+# them. Safe to run on every start: it skips what is already done.
 #
 # Runs in a plain alpine container (busybox sh and wget); the Garage image
 # has no shell.
@@ -16,7 +17,10 @@ echo "${S3_ACCESS_KEY_ID:-}" | grep -Eq '^GK[0-9a-f]{24}$' ||
   fail "S3_ACCESS_KEY_ID must be GK and 24 lowercase hex characters, e.g. echo GK\$(openssl rand -hex 12)"
 echo "${S3_SECRET_ACCESS_KEY:-}" | grep -Eq '^[0-9a-f]{64}$' ||
   fail "S3_SECRET_ACCESS_KEY must be 64 lowercase hex characters, e.g. openssl rand -hex 32"
-echo "$S3_BUCKET" | grep -Eq '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' || fail "S3_BUCKET isn't a valid bucket name"
+buckets=$(echo "$S3_BUCKET,${S3_READONLY_BUCKETS:-}" | tr ',' ' ')
+for b in $buckets; do
+  echo "$b" | grep -Eq '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' || fail "\"$b\" isn't a valid bucket name"
+done
 
 api=${GARAGE_ADMIN_URL:-http://garage:3903}
 
@@ -56,12 +60,13 @@ else
   echo "garage-init: imported key $S3_ACCESS_KEY_ID"
 fi
 
-if ! bucket=$(get "/v2/GetBucketInfo?globalAlias=$S3_BUCKET" 2>/dev/null); then
-  bucket=$(post /v2/CreateBucket "{\"globalAlias\":\"$S3_BUCKET\"}")
-  echo "garage-init: created bucket $S3_BUCKET"
-fi
-bucket_id=$(echo "$bucket" | first_match '"id": *"[0-9a-f]\{64\}"' | first_match '[0-9a-f]\{64\}')
-[ -n "$bucket_id" ] || fail "couldn't read the bucket ID from: $bucket"
-
-post /v2/AllowBucketKey "{\"bucketId\":\"$bucket_id\",\"accessKeyId\":\"$S3_ACCESS_KEY_ID\",\"permissions\":{\"read\":true,\"write\":true,\"owner\":false}}" > /dev/null
-echo "garage-init: bucket $S3_BUCKET is ready"
+for b in $buckets; do
+  if ! bucket=$(get "/v2/GetBucketInfo?globalAlias=$b" 2>/dev/null); then
+    bucket=$(post /v2/CreateBucket "{\"globalAlias\":\"$b\"}")
+    echo "garage-init: created bucket $b"
+  fi
+  bucket_id=$(echo "$bucket" | first_match '"id": *"[0-9a-f]\{64\}"' | first_match '[0-9a-f]\{64\}')
+  [ -n "$bucket_id" ] || fail "couldn't read the bucket ID from: $bucket"
+  post /v2/AllowBucketKey "{\"bucketId\":\"$bucket_id\",\"accessKeyId\":\"$S3_ACCESS_KEY_ID\",\"permissions\":{\"read\":true,\"write\":true,\"owner\":false}}" > /dev/null
+  echo "garage-init: bucket $b is ready"
+done

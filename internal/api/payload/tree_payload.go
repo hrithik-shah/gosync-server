@@ -14,6 +14,7 @@ type (
 	Directory         = dto.Directory
 	File              = dto.File
 	Version           = dto.Version
+	VersionChunks     = dto.VersionChunks
 	DirectoryMutation = dto.DirectoryMutation
 	FileMutation      = dto.FileMutation
 	VersionMutation   = dto.VersionMutation
@@ -45,10 +46,17 @@ type RestoreRequest struct {
 }
 
 type NewVersion struct {
-	ID          string    `json:"id" validate:"required,uuid"`
-	Size        *int64    `json:"size" validate:"required,gte=0"`
-	ContentHash string    `json:"content_hash" validate:"required,sha256hex"`
-	Mtime       time.Time `json:"mtime" validate:"required"`
+	ID          string     `json:"id" validate:"required,uuid"`
+	Size        *int64     `json:"size" validate:"required,gte=0"`
+	ContentHash string     `json:"content_hash" validate:"required,sha256hex"`
+	Mtime       time.Time  `json:"mtime" validate:"required"`
+	Chunks      []ChunkRef `json:"chunks" validate:"omitempty,min=1,dive"`
+}
+
+// ChunkRef is one chunk of a new version's content (PROTOCOL.md §13).
+type ChunkRef struct {
+	Hash string `json:"hash" validate:"required,sha256hex"`
+	Size *int64 `json:"size" validate:"required,gte=1"`
 }
 
 type CreateFileRequest struct {
@@ -61,6 +69,7 @@ type CreateFileRequest struct {
 type CreateVersionRequest struct {
 	NewVersion
 	ParentVersionIDs []string `json:"parent_version_ids" validate:"required,min=1,max=32,unique,dive,uuid"`
+	Squash           bool     `json:"squash"`
 }
 
 type SyncPlanRequest struct {
@@ -78,12 +87,19 @@ type SyncTreeRequest struct {
 }
 
 func (v NewVersion) Input() dto.NewVersionInput {
-	return dto.NewVersionInput{
+	in := dto.NewVersionInput{
 		ID:          uuid.MustParse(v.ID), // validated
 		Size:        *v.Size,
 		ContentHash: v.ContentHash,
 		Mtime:       v.Mtime,
 	}
+	if v.Chunks != nil {
+		in.Chunks = make([]dto.ChunkRef, len(v.Chunks))
+		for i, c := range v.Chunks {
+			in.Chunks[i] = dto.ChunkRef{Hash: c.Hash, Size: *c.Size}
+		}
+	}
+	return in
 }
 
 // UUIDs parses already-validated UUID strings.

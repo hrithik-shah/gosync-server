@@ -24,6 +24,11 @@ var Defaults = Config{
 	blobGCGrace:    24 * time.Hour,
 	blobGCInterval: time.Hour,
 
+	minVersionInterval:    2 * time.Second,
+	maxSquashWindow:       24 * time.Hour,
+	contentVerifyInterval: time.Minute,
+	contentVerifyRate:     64 << 20, // 64 MiB/s
+
 	cookieSecure:    true,
 	downloadLinkTTL: 10 * time.Minute,
 

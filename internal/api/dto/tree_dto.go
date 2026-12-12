@@ -22,6 +22,9 @@ type Version struct {
 	DeviceID         *uuid.UUID  `json:"device_id"`
 	CreatedAt        time.Time   `json:"created_at"`
 	Seq              int64       `json:"seq"`
+	// SquashedInto is set on a squashed version: the version that
+	// replaced it (PROTOCOL.md §13.5).
+	SquashedInto *uuid.UUID `json:"squashed_into,omitempty"`
 }
 
 // Directory (openapi: Directory).
@@ -64,6 +67,8 @@ type VersionMutation struct {
 	Seq     int64   `json:"seq"`
 	Version Version `json:"version"`
 	File    File    `json:"file"`
+	// SquashedVersionID is the version this one squashed, if any.
+	SquashedVersionID *uuid.UUID `json:"squashed_version_id,omitempty"`
 }
 
 // ChildEntry is one item of a directory listing; exactly one of
@@ -111,6 +116,15 @@ type NewVersionInput struct {
 	Size        int64
 	ContentHash string
 	Mtime       time.Time
+	// Chunks is the content as a chunk list (PROTOCOL.md §13). Nil means
+	// one chunk: the whole file, uploaded under ContentHash.
+	Chunks []ChunkRef
+}
+
+// ChunkRef is one entry of a chunk list in a request.
+type ChunkRef struct {
+	Hash string
+	Size int64
 }
 
 type CreateFileInput struct {
@@ -123,6 +137,9 @@ type CreateFileInput struct {
 type CreateVersionInput struct {
 	NewVersionInput
 	ParentVersionIDs []uuid.UUID
+	// Squash asks to replace the single parent instead of adding to the
+	// history, when the rules allow it (PROTOCOL.md §13.5).
+	Squash bool
 }
 
 // ── sync ──
@@ -240,6 +257,20 @@ type VersionCreatedPayload struct {
 	Version  Version     `json:"version"`
 	Heads    []uuid.UUID `json:"heads"`
 	Conflict bool        `json:"conflict"`
+	// SquashedVersionID is the version this one replaced; clients drop
+	// it from the history they show.
+	SquashedVersionID *uuid.UUID `json:"squashed_version_id,omitempty"`
+}
+
+// VersionChunk is one entry of a version's chunk list (PROTOCOL.md §13).
+type VersionChunk struct {
+	Hash   string `json:"hash"`
+	Size   int64  `json:"size"`
+	Offset int64  `json:"offset"`
+}
+
+type VersionChunks struct {
+	Chunks []VersionChunk `json:"chunks"`
 }
 
 // Blob is uploaded content (PROTOCOL.md §10).

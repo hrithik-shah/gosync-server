@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ type Config struct {
 	s3Endpoint        string // URL; the scheme picks TLS
 	s3Region          string
 	s3Bucket          string
+	s3ReadOnlyBuckets string
 	s3AccessKeyID     string
 	s3SecretAccessKey string
 	s3Prefix          string
@@ -45,6 +47,11 @@ type Config struct {
 	libraryQuota   int64 // 0 = unlimited
 	blobGCGrace    time.Duration
 	blobGCInterval time.Duration
+
+	minVersionInterval    time.Duration // 0 = no limit
+	maxSquashWindow       time.Duration
+	contentVerifyInterval time.Duration
+	contentVerifyRate     int64 // bytes per second; 0 = unlimited
 
 	cookieSecure    bool
 	downloadLinkTTL time.Duration
@@ -73,11 +80,27 @@ func (c Config) EventRetentionCount() int64        { return c.eventRetentionCoun
 func (c Config) EventRetentionAge() time.Duration  { return c.eventRetentionAge }
 func (c Config) EventPruneInterval() time.Duration { return c.eventPruneInterval }
 
-func (c Config) StorageBackend() string    { return c.storageBackend }
-func (c Config) StorageDir() string        { return c.storageDir }
-func (c Config) S3Endpoint() string        { return c.s3Endpoint }
-func (c Config) S3Region() string          { return c.s3Region }
-func (c Config) S3Bucket() string          { return c.s3Bucket }
+func (c Config) StorageBackend() string { return c.storageBackend }
+func (c Config) StorageDir() string     { return c.storageDir }
+func (c Config) S3Endpoint() string     { return c.s3Endpoint }
+func (c Config) S3Region() string       { return c.s3Region }
+func (c Config) S3Bucket() string       { return c.s3Bucket }
+
+// S3Buckets lists the buckets new content is spread over (S3_BUCKET, a
+// comma-separated list), and S3ReadOnlyBuckets those still read from but
+// no longer written to.
+func (c Config) S3Buckets() []string         { return splitList(c.s3Bucket) }
+func (c Config) S3ReadOnlyBuckets() []string { return splitList(c.s3ReadOnlyBuckets) }
+
+func splitList(v string) []string {
+	var out []string
+	for _, e := range strings.Split(v, ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
 func (c Config) S3AccessKeyID() string     { return c.s3AccessKeyID }
 func (c Config) S3SecretAccessKey() string { return c.s3SecretAccessKey }
 func (c Config) S3Prefix() string          { return c.s3Prefix }
@@ -86,6 +109,11 @@ func (c Config) MaxFileSize() int64            { return c.maxFileSize }
 func (c Config) LibraryQuota() int64           { return c.libraryQuota }
 func (c Config) BlobGCGrace() time.Duration    { return c.blobGCGrace }
 func (c Config) BlobGCInterval() time.Duration { return c.blobGCInterval }
+
+func (c Config) MinVersionInterval() time.Duration    { return c.minVersionInterval }
+func (c Config) MaxSquashWindow() time.Duration       { return c.maxSquashWindow }
+func (c Config) ContentVerifyInterval() time.Duration { return c.contentVerifyInterval }
+func (c Config) ContentVerifyRate() int64             { return c.contentVerifyRate }
 
 // CookieSecure sets the Secure flag on the browser session cookie. Only
 // turn it off to serve browsers over plain HTTP other than localhost.
@@ -185,6 +213,7 @@ func Load() error {
 	str("S3_ENDPOINT", &cfg.s3Endpoint)
 	str("S3_REGION", &cfg.s3Region)
 	str("S3_BUCKET", &cfg.s3Bucket)
+	str("S3_READONLY_BUCKETS", &cfg.s3ReadOnlyBuckets)
 	str("S3_ACCESS_KEY_ID", &cfg.s3AccessKeyID)
 	str("S3_SECRET_ACCESS_KEY", &cfg.s3SecretAccessKey)
 	str("S3_PREFIX", &cfg.s3Prefix)
@@ -198,6 +227,18 @@ func Load() error {
 		return err
 	}
 	if err := dur("BLOB_GC_INTERVAL", &cfg.blobGCInterval); err != nil {
+		return err
+	}
+	if err := dur("MIN_VERSION_INTERVAL", &cfg.minVersionInterval); err != nil {
+		return err
+	}
+	if err := dur("MAX_SQUASH_WINDOW", &cfg.maxSquashWindow); err != nil {
+		return err
+	}
+	if err := dur("CONTENT_VERIFY_INTERVAL", &cfg.contentVerifyInterval); err != nil {
+		return err
+	}
+	if err := size("CONTENT_VERIFY_RATE", &cfg.contentVerifyRate); err != nil {
 		return err
 	}
 
@@ -273,6 +314,16 @@ func (c Config) ValidateForServer() error {
 		if u, err := url.Parse(c.s3Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("S3_ENDPOINT must be an http:// or https:// URL, got %q", c.s3Endpoint)
 		}
+		seen := map[string]bool{}
+		for _, b := range append(c.S3Buckets(), c.S3ReadOnlyBuckets()...) {
+			if !bucketName.MatchString(b) {
+				return fmt.Errorf("S3_BUCKET and S3_READONLY_BUCKETS: %q isn't a valid bucket name", b)
+			}
+			if seen[b] {
+				return fmt.Errorf("S3_BUCKET and S3_READONLY_BUCKETS: bucket %q is listed twice", b)
+			}
+			seen[b] = true
+		}
 	default:
 		return fmt.Errorf("STORAGE_BACKEND must be local or s3, got %q", c.storageBackend)
 	}
@@ -281,6 +332,12 @@ func (c Config) ValidateForServer() error {
 	}
 	if c.blobGCGrace <= 0 || c.blobGCInterval <= 0 {
 		return errors.New("BLOB_GC_GRACE and BLOB_GC_INTERVAL must be positive")
+	}
+	if c.minVersionInterval < 0 || c.maxSquashWindow <= 0 {
+		return errors.New("MIN_VERSION_INTERVAL must not be negative and MAX_SQUASH_WINDOW must be positive")
+	}
+	if c.contentVerifyInterval <= 0 || c.contentVerifyRate < 0 {
+		return errors.New("CONTENT_VERIFY_INTERVAL must be positive and CONTENT_VERIFY_RATE must not be negative")
 	}
 	if c.downloadLinkTTL <= 0 || c.downloadLinkTTL > 24*time.Hour {
 		return errors.New("DOWNLOAD_LINK_TTL must be positive and at most 24h")
@@ -315,6 +372,8 @@ func ParseSize(s string) (int64, error) {
 	}
 	return int64(f * float64(mult)), nil
 }
+
+var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
 var sizeUnits = map[string]int64{
 	"": 1, "b": 1,

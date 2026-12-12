@@ -60,7 +60,7 @@ func TestLimiterSweepsIdleBuckets(t *testing.T) {
 }
 
 func TestRateLimitByIPMiddleware(t *testing.T) {
-	h := RateLimitByIP(2, 1)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h := RateLimitByIP(MemoryLimits().Limiter("login", 2, 1))(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	do := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/auth/login", nil)

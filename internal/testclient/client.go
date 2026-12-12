@@ -16,12 +16,17 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"gosync/internal/api/dto"
+	"gosync/internal/chunker"
 	"gosync/internal/merkle"
 )
 
@@ -50,26 +55,54 @@ type Client struct {
 	// Cursor is the last seq applied from the event stream (PROTOCOL.md §3.3).
 	Cursor int64
 
+	// SquashWindow: an edit within this long of this client's own
+	// previous version of a file replaces it (PROTOCOL.md §13.5). 0 turns
+	// squashing off.
+	SquashWindow time.Duration
+	// Parallel is how many chunks upload at once (PROTOCOL.md §13.2).
+	Parallel int
+	// WholeFiles uploads content as one piece with no chunk list, as a
+	// Phase 2 client does.
+	WholeFiles bool
+
+	// Uploaded and Downloaded count content bytes sent and fetched.
+	Uploaded   atomic.Int64
+	Downloaded atomic.Int64
+
 	dirs     map[uuid.UUID]*Dir
 	files    map[uuid.UUID]*File
 	versions map[uuid.UUID]dto.Version
+	// mine records when this client created each of its versions, by its
+	// own clock, for squashing.
+	mine map[uuid.UUID]time.Time
+	// chunks holds the content of every chunk this client has, by hash,
+	// so downloads fetch only the rest.
+	chunks map[string][]byte
 }
+
+// DefaultSquashWindow is the clients' default squash window.
+const DefaultSquashWindow = 5 * time.Minute
 
 func New(baseURL, token string, libraryID, rootID, deviceID uuid.UUID) *Client {
 	return &Client{
 		BaseURL: baseURL, Token: token, LibraryID: libraryID, RootID: rootID, DeviceID: deviceID,
-		HTTP:     &http.Client{Timeout: 30 * time.Second},
-		dirs:     map[uuid.UUID]*Dir{rootID: {ID: rootID}},
-		files:    map[uuid.UUID]*File{},
-		versions: map[uuid.UUID]dto.Version{},
+		HTTP:         &http.Client{Timeout: 30 * time.Second},
+		SquashWindow: DefaultSquashWindow,
+		Parallel:     4,
+		dirs:         map[uuid.UUID]*Dir{rootID: {ID: rootID}},
+		files:        map[uuid.UUID]*File{},
+		versions:     map[uuid.UUID]dto.Version{},
+		mine:         map[uuid.UUID]time.Time{},
+		chunks:       map[string][]byte{},
 	}
 }
 
 // APIError is a non-2xx response.
 type APIError struct {
-	Status int
-	Code   string
-	Body   string
+	Status     int
+	Code       string
+	Body       string
+	RetryAfter time.Duration // from Retry-After, on 429
 }
 
 func (e *APIError) Error() string { return fmt.Sprintf("%d %s: %s", e.Status, e.Code, e.Body) }
@@ -129,38 +162,120 @@ func (c *Client) send(ctx context.Context, method, path, contentType string, bod
 	if resp.StatusCode >= 400 {
 		var e struct{ Code string }
 		_ = json.Unmarshal(data, &e)
-		return nil, &APIError{Status: resp.StatusCode, Code: e.Code, Body: string(data)}
+		ae := &APIError{Status: resp.StatusCode, Code: e.Code, Body: string(data)}
+		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+			ae.RetryAfter = time.Duration(s) * time.Second
+		}
+		return nil, ae
 	}
 	return data, nil
 }
 
 // ── push: local changes, applied locally from the server's response ──
 
-// newVersion uploads content if the library lacks it (PROTOCOL.md §10.1)
-// and returns a version body for it.
+// newVersion uploads content's chunks the library lacks, several at a
+// time, and returns a version body for it (PROTOCOL.md §13.2).
 func (c *Client) newVersion(ctx context.Context, content string) (map[string]any, error) {
-	h := sha256.Sum256([]byte(content))
-	hash := hex.EncodeToString(h[:])
-	var missing struct{ Missing []string }
-	if err := c.call(ctx, "POST", "/blobs/missing", map[string]any{"hashes": []string{hash}}, &missing); err != nil {
-		return nil, err
+	data := []byte(content)
+	h := sha256.Sum256(data)
+	body := map[string]any{"id": uuid.New(), "size": len(data), "content_hash": hex.EncodeToString(h[:]), "mtime": time.Now().UTC()}
+	refs := chunker.Split(data)
+	if c.WholeFiles {
+		refs = nil
 	}
-	if len(missing.Missing) > 0 {
-		if _, err := c.send(ctx, "PUT", "/blobs/"+hash, "application/octet-stream", []byte(content)); err != nil {
+	if len(refs) == 0 {
+		// Empty content, or a whole-file upload: one chunk, the whole
+		// file, sent without a chunk list.
+		refs = []chunker.Ref{{Hash: h, Size: int64(len(data))}}
+	} else {
+		list := make([]map[string]any, len(refs))
+		for i, r := range refs {
+			list[i] = map[string]any{"hash": hex.EncodeToString(r.Hash[:]), "size": r.Size}
+		}
+		body["chunks"] = list
+	}
+
+	hashes := make([]string, 0, len(refs))
+	byHash := map[string]chunker.Ref{}
+	for _, r := range refs {
+		hx := hex.EncodeToString(r.Hash[:])
+		if _, dup := byHash[hx]; !dup {
+			hashes = append(hashes, hx)
+			byHash[hx] = r
+		}
+		c.chunks[hx] = data[r.Offset : r.Offset+r.Size]
+	}
+	var missing []string
+	for batch := range slices.Chunk(hashes, 1000) {
+		var out struct{ Missing []string }
+		if err := c.call(ctx, "POST", "/blobs/missing", map[string]any{"hashes": batch}, &out); err != nil {
 			return nil, err
 		}
+		missing = append(missing, out.Missing...)
 	}
-	return map[string]any{"id": uuid.New(), "size": len(content), "content_hash": hash, "mtime": time.Now().UTC()}, nil
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(1, c.Parallel))
+	for _, hx := range missing {
+		r := byHash[hx]
+		g.Go(func() error {
+			if _, err := c.send(gctx, "PUT", "/blobs/"+hx, "application/octet-stream", data[r.Offset:r.Offset+r.Size]); err != nil {
+				return err
+			}
+			c.Uploaded.Add(r.Size)
+			return nil
+		})
+	}
+	return body, g.Wait()
 }
 
-// Download returns a version's content, checked against its hash.
+// Download returns a version's content: it reads the version's chunk
+// list, fetches the chunks it doesn't have, and checks every chunk and
+// the whole against their hashes (PROTOCOL.md §13.2, §13.4).
 func (c *Client) Download(ctx context.Context, fileID, versionID uuid.UUID) ([]byte, error) {
-	data, err := c.send(ctx, "GET", "/files/"+fileID.String()+"/versions/"+versionID.String()+"/content", "", nil)
-	if err != nil {
+	var list dto.VersionChunks
+	if err := c.call(ctx, "GET", "/files/"+fileID.String()+"/versions/"+versionID.String()+"/chunks", nil, &list); err != nil {
 		return nil, err
 	}
+	var need []dto.VersionChunk
+	queued := map[string]bool{}
+	for _, ch := range list.Chunks {
+		if _, ok := c.chunks[ch.Hash]; !ok && !queued[ch.Hash] {
+			queued[ch.Hash] = true
+			need = append(need, ch)
+		}
+	}
+	var mu sync.Mutex
+	fetched := map[string][]byte{}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(1, c.Parallel))
+	for _, ch := range need {
+		g.Go(func() error {
+			b, err := c.send(gctx, "GET", "/blobs/"+ch.Hash, "", nil)
+			if err != nil {
+				return err
+			}
+			if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != ch.Hash {
+				return fmt.Errorf("chunk %s hashes to %x", ch.Hash, sum)
+			}
+			c.Downloaded.Add(int64(len(b)))
+			mu.Lock()
+			fetched[ch.Hash] = b
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	for h, b := range fetched {
+		c.chunks[h] = b
+	}
+	var data []byte
+	for _, ch := range list.Chunks {
+		data = append(data, c.chunks[ch.Hash]...)
+	}
 	h := sha256.Sum256(data)
-	if want := c.versions[versionID].ContentHash; hex.EncodeToString(h[:]) != want {
+	if want := c.versions[versionID].ContentHash; want != "" && hex.EncodeToString(h[:]) != want {
 		return nil, fmt.Errorf("downloaded content of version %s hashes to %x, want %s", versionID, h, want)
 	}
 	return data, nil
@@ -186,6 +301,7 @@ func (c *Client) CreateFile(ctx context.Context, parent uuid.UUID, name, content
 	err = c.call(ctx, "POST", "/files", map[string]any{"id": id, "parent_id": parent, "name": name, "version": version}, &out)
 	if err == nil {
 		c.applyFile(out.File)
+		c.mine[out.File.Heads[0].ID] = time.Now()
 	}
 	return id, err
 }
@@ -202,12 +318,41 @@ func (c *Client) Edit(ctx context.Context, fileID uuid.UUID, content string) err
 		return err
 	}
 	body["parent_version_ids"] = f.Heads
+	// Squash an edit made soon after this client's own previous version.
+	if len(f.Heads) == 1 && c.SquashWindow > 0 {
+		if at, ok := c.mine[f.Heads[0]]; ok && time.Since(at) < c.SquashWindow {
+			body["squash"] = true
+		}
+	}
 	var out dto.VersionMutation
-	err = c.call(ctx, "POST", "/files/"+fileID.String()+"/versions", body, &out)
+	for {
+		err = c.call(ctx, "POST", "/files/"+fileID.String()+"/versions", body, &out)
+		var ae *APIError
+		if !errors.As(err, &ae) || ae.Code != "rate_limited" {
+			break
+		}
+		// Too soon after the previous version (§13.6): wait, then retry
+		// the same request.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(max(ae.RetryAfter, 100*time.Millisecond)):
+		}
+	}
 	if err == nil {
 		c.applyFile(out.File)
+		c.mine[out.Version.ID] = time.Now()
+		if out.SquashedVersionID != nil {
+			c.forget(*out.SquashedVersionID)
+		}
 	}
 	return err
+}
+
+// forget drops a squashed version (§13.5).
+func (c *Client) forget(id uuid.UUID) {
+	delete(c.versions, id)
+	delete(c.mine, id)
 }
 
 // Update renames and/or moves a file or directory.
@@ -434,6 +579,9 @@ func (c *Client) apply(ctx context.Context, ev dto.Event) error {
 			heads := slices.Clone(p.Heads)
 			sortIDs(heads)
 			f.Heads = heads
+		}
+		if p.SquashedVersionID != nil {
+			c.forget(*p.SquashedVersionID)
 		}
 	default:
 		// Unknown types are skipped (§3.2).

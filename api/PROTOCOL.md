@@ -37,7 +37,7 @@ heads := (heads − parent_version_ids) ∪ {new_version_id}
 | Concurrent edit, both clients from the same base | Both send `parents = [h]` | The first fast-forwards; the second forks. |
 | Merge | `parents = [h1, h2, …]`, all current heads | One version with several parents. Back to 1 head. |
 | Partial merge | `parents` = some of the heads | Only those heads are replaced; the file may still be in conflict. |
-| Restore old content | `parents = current heads`, `content_hash` = the old version's hash | A new version. History is never rewritten. |
+| Restore old content | `parents = current heads`, `content_hash` = the old version's hash | A new version. History is never rewritten, except by squashing (§13.5). |
 
 The server **never rejects a version because its base is stale**. A stale base produces a fork instead. The server never merges content; clients and the web UI do.
 
@@ -72,7 +72,7 @@ Clients apply events in `seq` order and MUST make applying an event idempotent: 
 | `file_deleted` | Remove the file. |
 | `dir_restored` | Recreate the directory, then fetch its subtree with `POST /sync/tree` starting at `dir_id`. |
 | `file_restored` | Recreate the file with the given `heads`. |
-| `version_created` | Add `version`; set the file's heads to `heads`. |
+| `version_created` | Add `version`; set the file's heads to `heads`. If `squashed_version_id` is set, drop that version from the history you show (§13.5). |
 | Unknown type | Skip it and advance the cursor. A client that cares SHOULD schedule a Merkle sync. |
 
 - **Own events:** a client MAY skip events whose `device_id` is its own, since it already applied the change locally, but it MUST still advance its cursor past them.
@@ -168,7 +168,7 @@ then run events mode with after := S0
 
 ### 4.4 Watch
 
-`GET /sync/watch` is Server-Sent Events. It sends `event: head` with `{"head_seq": n}` on connect and whenever `head_seq` advances, coalesced. Ping comments are sent every 25 s. Clients reconnect with backoff (1 s → 60 s, with jitter). The stream is only a notification; the data always comes from `/sync/events`.
+`GET /sync/watch` is Server-Sent Events. It sends `event: head` with `{"head_seq": n}` on connect and whenever `head_seq` advances, coalesced. Ping comments are sent every 25 s. Clients reconnect with backoff (1 s → 60 s, with jitter). The stream is only a notification; the data always comes from `/sync/events`. With several server instances, a stream hears writes made on any of them (§14.2).
 
 ## 5. Merkle hashes (`gosync-merkle-v1`)
 
@@ -269,11 +269,15 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | Version parents | 32 |
 | JSON request body | 1 MiB |
 | Content per upload (`max_file_size`) | 10 GiB (`MAX_FILE_SIZE`) |
+| Chunks (`chunk_min_size` / `chunk_avg_size` / `chunk_max_size`) | 256 KiB / 1 MiB / 4 MiB, fixed by `gosync-fastcdc-v1` (§13.1) |
+| Chunks per version | `size / chunk_min_size + 1`; the JSON body limit for creating a file or version grows to fit (§13.2) |
+| Versions of one file from one device (`min_version_interval_ms`) | One per 2 seconds (`MIN_VERSION_INTERVAL`, §13.6) |
+| Oldest version that can be squashed (`max_squash_window_seconds`) | 24 hours (`MAX_SQUASH_WINDOW`, §13.5) |
 | Hashes per `POST /blobs/missing` (`max_missing_batch`) | 1000 |
 | Library quota | Unlimited (`LIBRARY_QUOTA`); each library reports its own as `quota_bytes` |
 | Uploaded content no version uses | Collected after 24 hours (`BLOB_GC_GRACE`) |
 | Upload or download making no progress | Cut off after 60 seconds |
-| Login and register attempts per client IP | burst of 10, then 10 per minute (§11.3) |
+| Login and register attempts per client IP | burst of 10, then 10 per minute (§11.3), shared by all server instances (§14.3) |
 | Refreshes per client IP | burst of 60, then 60 per minute: separate from login's, since browsers refresh on every page load |
 | Download links | Valid for 10 minutes (`DOWNLOAD_LINK_TTL`) |
 
@@ -286,7 +290,7 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 
 ## 10. Content
 
-Phase 2 stores file content. A version's bytes are kept as content-addressed **blobs**, keyed by SHA-256. Each version has a manifest of chunks. In Phase 2 every version has exactly one chunk, the whole file, whose hash is the version's `content_hash`. Phase 4 adds content-defined chunking without changing downloads.
+Phase 2 stores file content. A version's bytes are kept as content-addressed **blobs**, keyed by SHA-256. Each version has a list of chunks. A version uploaded whole has exactly one chunk, the whole file, whose hash is the version's `content_hash`; Phase 4 clients split files into chunks (§13). Downloads work the same either way.
 
 ### 10.1 Uploading a version
 
@@ -313,7 +317,7 @@ The server stores each distinct content once, however many libraries upload it. 
 
 - `GET /files/{id}/versions/{v}/content` serves one version.
 - `GET /files/{id}/content` serves the file's head. A file in conflict answers `409 file_conflict` with `details.heads`.
-- Content of deleted files stays downloadable until it is purged (not before Phase 5).
+- Content of deleted files stays downloadable until it is purged (not before Phase 6).
 - **Headers:** `Content-Type: application/octet-stream` always (the server never guesses a type), `Content-Disposition: attachment` with the file name, `ETag: "<content_hash>"`, `Accept-Ranges: bytes`.
 - **Ranges** (RFC 9110): `Range: bytes=a-b`, `bytes=a-` and `bytes=-n`, also several at once (answered as `multipart/byteranges`). A range past the end answers `416 range_not_satisfiable`.
 - **Resuming:** send `Range: bytes=<received>-` with `If-Range: "<content_hash>"`. Version content never changes, so this only matters for `/files/{id}/content`, whose head may move between requests. If it did, the server sends the whole new content with `200` instead of a mismatched range.
@@ -327,7 +331,7 @@ The server stores each distinct content once, however many libraries upload it. 
 ### 10.4 Garbage collection
 
 - **Unused uploads:** content that no version in its library uses is removed from that library once it has gone unused for the grace period (24 hours by default). Re-uploading it, even when the server skips the body, restarts the period.
-- **Used content** is kept while any version uses it. Phase 2 never deletes versions, so in practice that is forever; snapshots and purging in Phase 5 change this.
+- **Used content** is kept while any version uses it. Phase 2 never deletes versions, so in practice that is forever; snapshots and purging in Phase 6 change this.
 - **Stored bytes** are deleted once no library has the content and no version uses it.
 
 ### 10.5 Quotas
@@ -363,3 +367,114 @@ A star is one user's bookmark on a file or directory. `PUT …/directories/{id}/
 - Adding a star twice, or removing one that isn't there, succeeds (`204`).
 - A star follows its item through renames and moves. A deleted item's star is kept but left out of `GET /stars`, and comes back if the item is restored.
 - Only stars in libraries the user is still a member of are listed.
+
+## 13. Chunking
+
+Phase 4 clients split files into chunks with content-defined chunking, so a small edit uploads and downloads a chunk or two instead of the whole file, and identical chunks are stored once. The server never chunks: it stores what clients upload and checks each chunk's hash.
+
+### 13.1 `gosync-fastcdc-v1`
+
+FastCDC with normalized chunking over a 32-bit gear hash. Every client MUST cut files exactly like this, or its chunks won't match anyone else's. `/meta/protocol` names the scheme as `chunk_scheme`.
+
+- **Sizes:** `MIN = 256 KiB`, `AVG = 1 MiB`, `MAX = 4 MiB`. Every chunk except a file's last is between `MIN` and `MAX` bytes. An empty file has no chunks.
+- **Gear table:** `gear[i]` = the first 4 bytes, big-endian, of `SHA-256("gosync-cdc-v1" || byte(i))`, for `i` in 0..255.
+- **Masks:** `MASK_S = 0xfffffc00` (22 high bits) and `MASK_L = 0xffffc000` (18 high bits).
+- **Cut:** given the bytes from the current chunk's start, at least `MAX` of them unless the file ends sooner:
+
+```
+cut(data):
+  n = len(data)
+  if n <= MIN: return n
+  if n > MAX: n = MAX
+  normal = min(n, AVG)
+  h = 0                                   # uint32; all arithmetic mod 2^32
+  for i in MIN ..< normal:
+    h = (h << 1) + gear[data[i]]
+    if h & MASK_S == 0: return i + 1
+  for i in normal ..< n:
+    h = (h << 1) + gear[data[i]]
+    if h & MASK_L == 0: return i + 1
+  return n
+```
+
+The first `MIN` bytes of a chunk are never hashed, and the hash restarts at zero for every chunk. Chunks average about 1.25 MiB.
+
+### 13.2 Uploading and downloading
+
+**Uploading** a version:
+1. Chunk the file and hash each chunk with SHA-256; hash the whole file too, for `content_hash`.
+2. `POST /blobs/missing` with the chunk hashes, in batches of up to `max_missing_batch`.
+3. Upload each missing chunk with `PUT /blobs/{hash}` (§10.1). Clients SHOULD upload several at once: 4 to 8 in parallel suits most links. Each chunk is checked as it arrives, so an interrupted upload resumes by asking for the missing chunks again.
+4. Create the file or version with `chunks: [{hash, size}, …]` in file order.
+
+The server checks, under the library lock:
+- **Every chunk is uploaded to this library,** with the size it was uploaded with. Missing ones answer `409 content_missing` with all of them, in order, in `details.missing`. A size that differs answers `400 invalid_request` (`details: {field: "chunks[i].size", rule: content_size}`).
+- **The sizes add up to `size`** (`rule: chunk_sizes`), and there are at most `size / MIN + 1` of them (`rule: chunk_count`).
+- **A single chunk is the whole file,** so its hash must be `content_hash` (`rule: chunk_hash`).
+
+It does **not** read the chunks back to check that together they hash to `content_hash`: that is checked afterwards (§13.4). Leaving `chunks` out still works, and means one chunk, the whole file, uploaded under `content_hash`; empty files always leave it out. Version identity, `content_hash`, ETags and Merkle hashes are the same whichever way a version was uploaded.
+
+**Downloading:** `GET …/versions/{v}/chunks` returns the version's chunk list (`{hash, size, offset}`, in file order), and `GET /blobs/{hash}` returns one chunk, to anyone who can read the library and only if the library holds that content. A client keeps the chunks of the versions it has and fetches only the rest. Downloading the whole version (§10.3) still works for every version.
+
+### 13.3 Test vectors
+
+`api/testdata/cdc_vectors.json` holds inputs, described by a small generator, with the chunks they must produce: edge cases around `MIN`, uniform input that is cut at `MAX`, 12 MiB of random bytes, and the same bytes after a one-byte change and after a 100-byte insertion, each of which changes only one chunk. It also holds the gear table's digest. Every chunker MUST reproduce them exactly.
+
+### 13.4 Checking content
+
+The server trusts a new version's `content_hash` when it's created, and checks it afterwards:
+- **Clients check every download** against `content_hash` (or a chunk against its hash), which also catches storage damage.
+- **A background job** reads each new version's chunks in order, hashes them, and records whether they match `content_hash`. It reads at most `CONTENT_VERIFY_RATE` bytes a second (default 64 MiB). A mismatch is logged as an error. Versions uploaded as one chunk need no check: the upload itself checked the hash.
+
+### 13.5 Squashing
+
+Apps that save often would otherwise fill a file's history with versions seconds apart. Clients cut that down twice:
+- **They gather edits.** A client uploads once a file has stopped changing for a few seconds, and while it keeps changing, at most every few seconds.
+- **They squash.** When a device uploads a new version of a file whose current version is one it made itself less than its squash window ago (default 5 minutes, a client option; 0 turns it off), it sends `squash: true`. Each squash restarts the window, so a file edited steadily for an hour ends with one version for that hour.
+
+The server squashes only if all of these hold, and otherwise creates the version normally:
+- the request names exactly one parent, and it is a current head;
+- the same device created that parent, and it isn't a merge (more than one parent);
+- the parent is younger than `max_squash_window_seconds` (`MAX_SQUASH_WINDOW`, default 24 hours), so a misbehaving client can't erase older history.
+
+**What squashing does:** the new version is created as usual, but takes the squashed version's parents as its own. The squashed version leaves the history (`GET /versions` omits it) and loses its chunk list, so content only it used is collected (§10.4). Its row stays, with `squashed_into` naming the version that replaced it: other devices may hold its ID as their base, so it must keep resolving.
+- **Responses:** `squashed_version_id` is set on the create response and on the `version_created` event. `GET …/versions/{v}` still answers for a squashed version; downloading it answers `410 version_squashed` with `details.squashed_into`.
+- **Parents never name a squashed version.** A new version whose parents include one is stored with that version's parents in its place. So an offline edit made on top of a version that was squashed meanwhile still forks, as it should, and shows up as a conflict with the version that replaced it.
+- Squashing is the one exception to history never being rewritten (§2.1).
+
+### 13.6 Version rate
+
+A device may not create versions of one file more often than `min_version_interval_ms` (`MIN_VERSION_INTERVAL`, default 2 seconds; 0 turns the limit off). A version sooner than that answers `429 rate_limited` with `Retry-After` and `details.reason: version_rate`. Clients that gather edits (§13.5) never hit it; it keeps a runaway client from flooding the event log. Creating a file is never refused, but its first version counts: a version of the file from the same device right after creating it waits too. Retrying a version with the same ID (§6) doesn't count.
+
+## 14. Running several server instances
+
+Server instances keep no state of their own between requests, so any number can run behind a load balancer, and any instance can serve any request, including the next request of the same client. Content storage scales separately: it is a pool of buckets that can grow without the servers or the stored data changing (§14.5).
+
+### 14.1 Coordination
+
+All coordination goes through Postgres, never through instance memory:
+- **Writes to a library** lock its row (`SELECT … FOR UPDATE`) for the whole transaction, on whichever instance they run. That gives gap-free event numbers (§3.1), one writer at a time for the Merkle hashes, and the version rules (§13.5–13.6) a consistent view. Writes to different libraries run in parallel.
+- **Reads** that must agree with themselves, such as a sync plan's `head_seq` and `root_hash`, come from one statement, so one snapshot.
+- **Uploads** stream their bytes without any lock, then take the library lock only to record the content and its quota.
+- **Download links** are signed with `JWT_SECRET`, so every instance must have the same one.
+
+### 14.2 Live updates
+
+A write queues a Postgres notification (`pg_notify`) inside its transaction, so it is delivered only once the write commits. Each instance holds one connection that listens for them and wakes its own watch streams (§4.4). If that connection drops, the instance reconnects and then announces the current head of every library it has watchers for, so no watcher misses a write made meanwhile.
+
+### 14.3 Rate limits
+
+Rate-limit buckets live in an unlogged Postgres table, updated in one atomic statement per request, so spreading attempts over instances doesn't multiply the limit. A database crash empties the table, which only refills everyone's buckets. The version-rate rule (§13.6) is checked under the library lock, so it is shared too.
+
+### 14.4 Background jobs
+
+Every instance runs the event pruner, garbage collector and content checker. They are safe to run on all of them at once:
+- **Pruning and collecting** a library take its lock with `SKIP LOCKED`: a library that a writer or another instance holds is skipped until the next round, so writers never queue behind them.
+- **Stored copies** are deleted by a statement only one instance can win, and the object only after that commits.
+- **Content checks** (§13.4) claim versions with a lease (`FOR UPDATE SKIP LOCKED`), so each is checked once, and a claim abandoned by a crashed instance expires.
+
+### 14.5 Storage buckets
+
+With S3 storage, `S3_BUCKET` may name several buckets. New content is spread over them by rendezvous hashing on its hash, and each stored copy's key records its bucket (`store/<bucket>/…`), so adding a bucket only directs part of the new writes to it: nothing moves. A bucket listed in `S3_READONLY_BUCKETS` takes no new content but is still read from and cleaned up, which drains it as content is replaced. Keys from before buckets were pooled are rewritten at startup to name the first bucket in `S3_BUCKET`, so when going from one bucket to several, list the existing one first.
+
+Local storage is one directory: several instances can share it only on one host (or a shared filesystem). Use S3 to spread instances over machines.

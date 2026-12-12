@@ -1,1 +1,129 @@
-# gosync
+# gosync-server
+
+The sync server for [gosync](https://github.com/hrithik-shah/gosync), a
+self-hosted file sync service. Devices keep libraries of folders and files
+in sync through it. It records every change as a numbered event, keeps a
+Merkle hash of every folder so a device that fell behind can catch up
+quickly, and stores each file's full version history, conflicts included.
+
+- **Versions:** each file has a version graph. Two devices editing at once
+  fork it, and the file shows both versions until a device uploads one
+  that merges them. Quick successive saves from one device can be merged
+  into one version (squashing), so the history stays readable.
+- **Content:** files are cut into chunks of about 1 MiB by content
+  (FastCDC), so an edit to a big file uploads and downloads only the
+  chunks that changed. Each distinct chunk is stored once, however many
+  files or libraries use it, while access stays per library. Storage is a
+  local directory or any S3-compatible service, with content spread over
+  one or more buckets.
+- **Sync:** a device asks how to catch up and gets one of three answers:
+  it's up to date, it should replay the events since its last sync, or it
+  should walk the Merkle tree to find the differences. A watch stream
+  (Server-Sent Events) tells it when there's something new.
+- **Scaling:** server instances hold no state of their own. Run as many as
+  you like behind a load balancer; they coordinate through Postgres.
+
+## The API
+
+- **[api/openapi.yaml](api/openapi.yaml)** is the contract: every endpoint,
+  request and response. The integration tests check every response
+  against it.
+- **[api/PROTOCOL.md](api/PROTOCOL.md)** is how to use it: the sync loop,
+  the version rules, the Merkle hash format, chunking, errors and limits.
+  Read it before writing a client.
+- **[api/testdata](api/testdata)** has test vectors for the Merkle hashes
+  and the chunker. Every client must reproduce them exactly.
+- `GET /api/v1/meta/protocol` reports the running server's limits and
+  schemes.
+
+## Run it
+
+Needs Docker with Compose v2.24 or later.
+
+1. Copy the settings and fill in at least `JWT_SECRET` and
+   `POSTGRES_PASSWORD` (the file explains each setting and how to make
+   secrets):
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Start Postgres, the migrations and the server:
+
+   ```bash
+   make up
+   ```
+
+The API is then at http://localhost:8080/api/v1, and `make smoke` checks it
+end to end. Content is stored in the `blob_data` volume.
+
+**S3 storage:** set `STORAGE_BACKEND=s3` and the `S3_*` settings, pointing
+at any S3-compatible store, or run the bundled single-node Garage:
+
+```bash
+docker compose --profile garage up -d --build --wait
+```
+
+`S3_BUCKET` can list several buckets. New content is spread over them, and
+more can be added later without moving anything (PROTOCOL.md §14.5).
+
+**With the web UI:** the top-level
+[gosync](https://github.com/hrithik-shah/gosync) repository runs this server
+with the web UI in front of it, and can run several server replicas behind
+it.
+
+## Develop
+
+Needs Go 1.26 and Docker (for Postgres).
+
+```bash
+make run               # Postgres in Docker, migrations, then the server with go run
+make test-integration  # all tests, against the compose Postgres
+```
+
+| Command | What it does |
+|---|---|
+| `make build` | Builds `bin/gosync` and `bin/gosync-migrate` |
+| `make test` | Unit tests only; tests that need Postgres are skipped |
+| `make test-integration` | Every test, with the race detector, against the compose Postgres |
+| `make lint` | `gofmt` and `go vet` |
+| `make migrate` / `make migrate-status` | Apply migrations / show which have run |
+| `make gen` | Regenerate `internal/api/repository` from the models (needs a migrated database) |
+| `make up` / `make down` / `make logs` | The Docker stack |
+| `make smoke` | Smoke-test a running server |
+
+Integration tests create a fresh database for each test on the Postgres at
+`GOSYNC_TEST_DATABASE_URL`; `make test-integration` sets it from `.env`.
+
+**What the tests cover:**
+- **Contract:** every request and response in the router tests is checked
+  against `api/openapi.yaml`.
+- **Invariants:** after each test, the server's state is checked: Merkle
+  hashes match a full recomputation, a file's current versions are exactly
+  the leaves of its version graph, and event numbers have no gaps.
+- **Convergence:** a reference client (`internal/testclient`) follows
+  PROTOCOL.md. Several of them make random edits, offline and concurrently,
+  and must end with identical trees. One test splits them across two
+  server instances while every background job also runs on both.
+
+## Layout
+
+| Path | What's there |
+|---|---|
+| `cmd/server` | The server |
+| `cmd/migrate` | Applies database migrations (run once per deploy, before the server) |
+| `cmd/gen` | Generates the typed query code in `internal/api/repository` |
+| `internal/api/router` | Routes and middleware wiring; most integration tests live here |
+| `internal/api/controller` | HTTP handlers: decode, call a service, encode |
+| `internal/api/service` | The logic: the locked write path, events, versions, sync, content, background jobs |
+| `internal/api/middleware` | Auth, devices, library access, rate limits, errors, request IDs |
+| `internal/merkle`, `internal/chunker` | The Merkle hash format and the content-defined chunker |
+| `internal/storage` | Content storage: local disk, S3, and a pool of buckets |
+| `internal/database/migrations` | SQL migrations (goose) |
+| `internal/testclient`, `internal/testutil` | The reference client, test servers, contract checks and invariants |
+| `deploy/garage` | The bundled Garage's config and setup script |
+| `scripts/smoke.sh` | End-to-end smoke test of a running server |
+
+CI (`.github/workflows/ci.yml`) runs the lint, the full test suite against
+Postgres, a check that generated code is current, and the Docker smoke test
+with local storage and with Garage.

@@ -24,6 +24,35 @@ func CheckInvariants(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
 	checkHeads(t, db, libraryID)
 	checkEventSeqs(t, db, libraryID)
 	checkContent(t, db, libraryID)
+	checkSquashes(t, db, libraryID)
+}
+
+// checkSquashes checks PROTOCOL.md §13.5 and §13.2: no head and no
+// stored parent is a squashed version, squashed versions have no chunks,
+// and every other version's chunks tile its size exactly.
+func checkSquashes(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
+	t.Helper()
+	var bad []string
+	must(t, db.Raw(`
+		SELECT 'head ' || h.version_id FROM file_heads h JOIN file_versions v ON v.id = h.version_id JOIN files f ON f.id = h.file_id
+		WHERE f.library_id = @lib AND v.squashed_at IS NOT NULL
+		UNION ALL
+		SELECT 'parent ' || p.parent_id || ' of ' || p.version_id FROM file_version_parents p
+		JOIN file_versions v ON v.id = p.parent_id JOIN files f ON f.id = v.file_id
+		WHERE f.library_id = @lib AND v.squashed_at IS NOT NULL
+		UNION ALL
+		SELECT 'chunks of squashed ' || v.id FROM file_versions v JOIN files f ON f.id = v.file_id
+		WHERE f.library_id = @lib AND v.squashed_at IS NOT NULL AND EXISTS (SELECT 1 FROM version_chunks c WHERE c.version_id = v.id)
+		UNION ALL
+		SELECT 'chunk offsets of ' || v.id FROM file_versions v JOIN files f ON f.id = v.file_id
+		WHERE f.library_id = @lib AND v.squashed_at IS NULL AND EXISTS (SELECT 1 FROM version_chunks c WHERE c.version_id = v.id)
+		  AND (v.size <> (SELECT sum(size) FROM version_chunks c WHERE c.version_id = v.id)
+		       OR EXISTS (SELECT 1 FROM version_chunks c WHERE c.version_id = v.id
+		                  AND c.start <> coalesce((SELECT sum(c2.size) FROM version_chunks c2 WHERE c2.version_id = v.id AND c2.idx < c.idx), 0)))`,
+		map[string]any{"lib": libraryID}).Scan(&bad).Error)
+	if len(bad) > 0 {
+		t.Errorf("squash or chunk invariants broken: %v", bad)
+	}
 }
 
 func checkContent(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
@@ -136,11 +165,13 @@ func checkHeads(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
 		Sinks  int
 		Both   int
 	}
-	// For each file: its heads, its sinks, and how many are both.
+	// For each file: its heads, its sinks, and how many are both. A
+	// squashed version is a sink too (its replacement took its parents),
+	// but it left the history and is never a head (PROTOCOL.md §13.5).
 	must(t, db.Raw(`
 		WITH sinks AS (
 			SELECT v.file_id, v.id FROM file_versions v
-			WHERE NOT EXISTS (SELECT 1 FROM file_version_parents p WHERE p.parent_id = v.id)
+			WHERE v.squashed_at IS NULL AND NOT EXISTS (SELECT 1 FROM file_version_parents p WHERE p.parent_id = v.id)
 		)
 		SELECT f.id AS file_id,
 		       (SELECT count(*) FROM file_heads h WHERE h.file_id = f.id) AS heads,

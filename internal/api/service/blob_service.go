@@ -106,6 +106,9 @@ func (s *BlobService) Upload(ctx context.Context, libraryID uuid.UUID, hash stri
 	// matches. Even when another library already has this hash we take
 	// the bytes: uploading them is how a library proves it has them.
 	key := fmt.Sprintf("sha256/%s/%s/%s", hash[:2], hash, uuid.NewString())
+	if p, ok := s.store.(storage.Placer); ok {
+		key = p.Place(hash, key) // which bucket, with several
+	}
 	h := sha256.New()
 	src := &countingReader{r: body}
 	if err := s.store.Put(ctx, key, io.TeeReader(src, h), size); err != nil {
@@ -228,19 +231,9 @@ type Chunk struct {
 // VersionContent looks up a version's content for download.
 func (s *BlobService) VersionContent(ctx context.Context, libraryID, fileID, versionID uuid.UUID) (Content, error) {
 	db := s.db.WithContext(ctx)
-	var rows []struct {
-		Size        int64
-		ContentHash string
-		Name        string
-	}
-	if err := db.Raw(`
-		SELECT v.size, v.content_hash, f.name
-		FROM file_versions v JOIN files f ON f.id = v.file_id
-		WHERE v.id = ? AND v.file_id = ? AND f.library_id = ?`, versionID, fileID, libraryID).Scan(&rows).Error; err != nil {
-		return Content{}, apperror.Internal("failed to load version", err)
-	}
-	if len(rows) == 0 {
-		return Content{}, apperror.NotFound("version not found")
+	rows, err := s.versionRow(ctx, libraryID, fileID, versionID)
+	if err != nil {
+		return Content{}, err
 	}
 	var chunks []Chunk
 	if err := db.Raw(`
@@ -253,6 +246,70 @@ func (s *BlobService) VersionContent(ctx context.Context, libraryID, fileID, ver
 		return Content{}, apperror.NotFound("this version has no stored content")
 	}
 	return Content{VersionID: versionID, Hash: rows[0].ContentHash, Size: rows[0].Size, Name: rows[0].Name, Chunks: chunks}, nil
+}
+
+type versionRow struct {
+	Size         int64
+	ContentHash  string
+	Name         string
+	SquashedInto *uuid.UUID
+}
+
+// versionRow loads what downloads need of a version: 404 if it isn't
+// the file's, 410 if it was squashed.
+func (s *BlobService) versionRow(ctx context.Context, libraryID, fileID, versionID uuid.UUID) ([]versionRow, error) {
+	var rows []versionRow
+	if err := s.db.WithContext(ctx).Raw(`
+		SELECT v.size, v.content_hash, f.name, v.squashed_into
+		FROM file_versions v JOIN files f ON f.id = v.file_id
+		WHERE v.id = ? AND v.file_id = ? AND f.library_id = ?`, versionID, fileID, libraryID).Scan(&rows).Error; err != nil {
+		return nil, apperror.Internal("failed to load version", err)
+	}
+	if len(rows) == 0 {
+		return nil, apperror.NotFound("version not found")
+	}
+	if rows[0].SquashedInto != nil {
+		return nil, apperror.VersionSquashed(*rows[0].SquashedInto)
+	}
+	return rows, nil
+}
+
+// VersionChunks returns a version's chunk list (PROTOCOL.md §13.2), so a
+// client can fetch only the chunks it lacks.
+func (s *BlobService) VersionChunks(ctx context.Context, libraryID, fileID, versionID uuid.UUID) (dto.VersionChunks, error) {
+	if _, err := s.versionRow(ctx, libraryID, fileID, versionID); err != nil {
+		return dto.VersionChunks{}, err
+	}
+	out := dto.VersionChunks{Chunks: []dto.VersionChunk{}}
+	if err := s.db.WithContext(ctx).Raw(`
+		SELECT chunk_hash AS hash, size, start AS "offset" FROM version_chunks
+		WHERE version_id = ? ORDER BY idx`, versionID).Scan(&out.Chunks).Error; err != nil {
+		return dto.VersionChunks{}, apperror.Internal("failed to load chunks", err)
+	}
+	if len(out.Chunks) == 0 {
+		return dto.VersionChunks{}, apperror.NotFound("this version has no stored content")
+	}
+	return out, nil
+}
+
+// LibraryBlob looks up one piece of content the library holds, for
+// GET /blobs/{hash}. Holding it means having uploaded it (§10.2), and
+// content a version uses stays held, so readers can fetch every chunk of
+// every version.
+func (s *BlobService) LibraryBlob(ctx context.Context, libraryID uuid.UUID, hash string) (Content, error) {
+	var rows []struct {
+		Key  string
+		Size int64
+	}
+	if err := s.db.WithContext(ctx).Raw(`
+		SELECT b.storage_key AS key, b.size FROM library_blobs lb JOIN blobs b ON b.hash = lb.hash
+		WHERE lb.library_id = ? AND lb.hash = ?`, libraryID, hash).Scan(&rows).Error; err != nil {
+		return Content{}, apperror.Internal("failed to look up content", err)
+	}
+	if len(rows) == 0 {
+		return Content{}, apperror.NotFound("content not found in this library")
+	}
+	return Content{Hash: hash, Size: rows[0].Size, Name: hash, Chunks: []Chunk{{Key: rows[0].Key, Size: rows[0].Size}}}, nil
 }
 
 // HeadContent looks up a file's current content. A file with several
@@ -388,7 +445,10 @@ func (s *BlobService) CollectGarbage(ctx context.Context, grace time.Duration) (
 	for _, lib := range libs {
 		var n int64
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Exec(`SELECT 1 FROM libraries WHERE id = ? FOR UPDATE`, lib).Error; err != nil {
+			// SKIP LOCKED: a library being written to, or collected by
+			// another instance, waits for the next round.
+			var locked []int
+			if err := tx.Raw(`SELECT 1 FROM libraries WHERE id = ? FOR UPDATE SKIP LOCKED`, lib).Scan(&locked).Error; err != nil || len(locked) == 0 {
 				return err
 			}
 			return tx.Raw(`
@@ -468,6 +528,27 @@ func (s *BlobService) RunGC(ctx context.Context, interval, grace time.Duration) 
 			case uploads > 0 || copies > 0:
 				slog.InfoContext(ctx, "collected unused content", "uploads", uploads, "stored_copies", copies)
 			}
+		}
+	}
+}
+
+// AdoptLegacyKeys prefixes stored copies' keys from before bucket pooling
+// with prefix, the pool's name for the bucket that holds them
+// (storage.Pool.LegacyPrefix), so they stay found however the pool
+// changes later. It runs at startup, in batches, and is safe on every
+// instance at once: each batch skips rows another one holds.
+func (s *BlobService) AdoptLegacyKeys(ctx context.Context, prefix string) (int64, error) {
+	var total int64
+	for {
+		res := s.db.WithContext(ctx).Exec(`
+			UPDATE blobs SET storage_key = ? || storage_key
+			WHERE hash IN (SELECT hash FROM blobs WHERE storage_key NOT LIKE 'store/%' LIMIT 1000 FOR UPDATE SKIP LOCKED)`, prefix)
+		if res.Error != nil {
+			return total, res.Error
+		}
+		total += res.RowsAffected
+		if res.RowsAffected == 0 {
+			return total, nil
 		}
 	}
 }

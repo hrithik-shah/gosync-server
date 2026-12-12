@@ -107,7 +107,7 @@ func (c *FileController) CreateVersion(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 	out, created, err := c.files.CreateVersion(r.Context(), middleware.MustLibraryID(r), middleware.MustDeviceID(r), fileID,
-		dto.CreateVersionInput{NewVersionInput: req.NewVersion.Input(), ParentVersionIDs: payload.UUIDs(req.ParentVersionIDs)})
+		dto.CreateVersionInput{NewVersionInput: req.NewVersion.Input(), ParentVersionIDs: payload.UUIDs(req.ParentVersionIDs), Squash: req.Squash})
 	if err != nil {
 		return err
 	}

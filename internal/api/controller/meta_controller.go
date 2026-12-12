@@ -2,19 +2,23 @@ package controller
 
 import (
 	"net/http"
+	"time"
 
 	"gosync/internal/api/payload"
 	"gosync/internal/api/utils/httputil"
+	"gosync/internal/chunker"
 	"gosync/internal/config"
 	"gosync/internal/merkle"
 )
 
 type MetaController struct {
-	maxFileSize int64
+	maxFileSize        int64
+	minVersionInterval time.Duration
+	maxSquashWindow    time.Duration
 }
 
-func NewMetaController(maxFileSize int64) *MetaController {
-	return &MetaController{maxFileSize: maxFileSize}
+func NewMetaController(maxFileSize int64, minVersionInterval, maxSquashWindow time.Duration) *MetaController {
+	return &MetaController{maxFileSize: maxFileSize, minVersionInterval: minVersionInterval, maxSquashWindow: maxSquashWindow}
 }
 
 // Protocol handles GET /meta/protocol: the constants clients must agree
@@ -29,5 +33,12 @@ func (c *MetaController) Protocol(w http.ResponseWriter, r *http.Request) error 
 		EventReplayThreshold: config.EventReplayThreshold,
 		MaxFileSize:          c.maxFileSize,
 		MaxMissingBatch:      config.MaxMissingBatch,
+
+		ChunkScheme:            chunker.Scheme,
+		ChunkMinSize:           chunker.MinSize,
+		ChunkAvgSize:           chunker.AvgSize,
+		ChunkMaxSize:           chunker.MaxSize,
+		MinVersionIntervalMs:   c.minVersionInterval.Milliseconds(),
+		MaxSquashWindowSeconds: int64(c.maxSquashWindow / time.Second),
 	})
 }

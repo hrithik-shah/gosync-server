@@ -9,4 +9,12 @@ type ProtocolInfo struct {
 	EventReplayThreshold int    `json:"event_replay_threshold"`
 	MaxFileSize          int64  `json:"max_file_size"`
 	MaxMissingBatch      int    `json:"max_missing_batch"`
+
+	// Chunking and versions (PROTOCOL.md §13).
+	ChunkScheme            string `json:"chunk_scheme"`
+	ChunkMinSize           int    `json:"chunk_min_size"`
+	ChunkAvgSize           int    `json:"chunk_avg_size"`
+	ChunkMaxSize           int    `json:"chunk_max_size"`
+	MinVersionIntervalMs   int64  `json:"min_version_interval_ms"`
+	MaxSquashWindowSeconds int64  `json:"max_squash_window_seconds"`
 }

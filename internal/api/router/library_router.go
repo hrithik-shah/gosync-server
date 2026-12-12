@@ -16,8 +16,9 @@ type libraryControllers struct {
 // aren't members. Mutations also need writer access and a registered,
 // non-revoked X-Device-ID, which becomes the events' origin. Content
 // uploads produce no events, so they need writer access but no device;
-// uploadLimit raises their body cap from the JSON limit to the file limit.
-func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWriter, requireDevice, uploadLimit Middleware) {
+// uploadLimit raises their body cap from the JSON limit to the file limit,
+// and versionLimit raises it for chunk lists.
+func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWriter, requireDevice, uploadLimit, versionLimit Middleware) {
 	r.Get("/", c.library.List)
 	r.Route("/{library_id}", func(lib *AppRouter) {
 		lib.Use(requireAccess)
@@ -32,12 +33,12 @@ func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWri
 		write.Post("/directories/{directory_id}/restore", c.directory.Restore)
 		lib.Get("/directories/{directory_id}/children", c.directory.Children)
 
-		write.Post("/files", c.file.Create)
+		write.With(versionLimit).Post("/files", c.file.Create)
 		lib.Get("/files/{file_id}", c.file.Get)
 		write.Patch("/files/{file_id}", c.file.Update)
 		write.Delete("/files/{file_id}", c.file.Delete)
 		write.Post("/files/{file_id}/restore", c.file.Restore)
-		write.Post("/files/{file_id}/versions", c.file.CreateVersion)
+		write.With(versionLimit).Post("/files/{file_id}/versions", c.file.CreateVersion)
 		lib.Get("/files/{file_id}/versions", c.file.ListVersions)
 		lib.Get("/files/{file_id}/versions/{version_id}", c.file.GetVersion)
 
@@ -51,8 +52,10 @@ func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWri
 		upload := lib.With(requireWriter)
 		upload.Post("/blobs/missing", c.content.Missing)
 		upload.With(uploadLimit).Put("/blobs/{hash}", c.content.Upload)
+		lib.Get("/blobs/{hash}", c.content.DownloadBlob)
 		lib.Get("/files/{file_id}/content", c.content.DownloadFile)
 		lib.Get("/files/{file_id}/versions/{version_id}/content", c.content.DownloadVersion)
+		lib.Get("/files/{file_id}/versions/{version_id}/chunks", c.content.VersionChunks)
 		lib.Post("/files/{file_id}/versions/{version_id}/download-link", c.content.CreateDownloadLink)
 
 		// Sync only reads: readers can sync too, and need no device.

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -8,27 +9,56 @@ import (
 	"gosync/internal/api/apperror"
 )
 
-// RateLimitByIP allows each client IP a burst of `burst` requests, refilled
-// at `perMinute` requests per minute (a token bucket). Over the limit it
+// A Limiter is a token bucket per key: each Allow takes a token, or says
+// how long until one is free.
+type Limiter interface {
+	Allow(ctx context.Context, key string) (ok bool, wait time.Duration, err error)
+}
+
+// Limits makes named limiters, each allowing burst requests per key,
+// refilled at perMinute requests a minute.
+type Limits interface {
+	Limiter(name string, burst, perMinute int) Limiter
+}
+
+// RateLimitByIP limits requests per client IP with l. Over the limit it
 // answers 429 rate_limited with Retry-After.
 //
 // It is meant for unauthenticated endpoints such as login, where it slows
 // password guessing. The client IP comes from ClientIP: the connection's
 // address, or behind a proxy listed in TRUSTED_PROXIES, the address that
 // proxy saw (see RealIP).
-//
-// State is in memory and per process.
-func RateLimitByIP(burst, perMinute int) func(http.Handler) http.Handler {
-	l := newLimiter(float64(burst), float64(perMinute)/60, time.Now)
+func RateLimitByIP(l Limiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if ok, wait := l.allow(ClientIP(r)); !ok {
+			ok, wait, err := l.Allow(r.Context(), ClientIP(r))
+			if err != nil {
+				WriteError(w, r, apperror.Internal("rate limit check failed", err))
+				return
+			}
+			if !ok {
 				WriteError(w, r, apperror.RateLimited(wait))
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// MemoryLimits keeps buckets in this process's memory: right for one
+// server instance and for tests. Several instances need limits they all
+// share (service.RateLimits), or each would grant the full limit.
+func MemoryLimits() Limits { return memoryLimits{} }
+
+type memoryLimits struct{}
+
+func (memoryLimits) Limiter(_ string, burst, perMinute int) Limiter {
+	return newLimiter(float64(burst), float64(perMinute)/60, time.Now)
+}
+
+func (l *limiter) Allow(_ context.Context, key string) (bool, time.Duration, error) {
+	ok, wait := l.allow(key)
+	return ok, wait, nil
 }
 
 type bucket struct {

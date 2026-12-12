@@ -150,3 +150,54 @@ func TestGarbageCollectionRaces(t *testing.T) {
 	retries.Range(func(any, any) bool { n++; return true })
 	t.Logf("%d GC runs; %d files needed a retry", gcRuns, n)
 }
+
+// Content stored before bucket pooling stays readable once the storage
+// becomes a pool, and its keys are rewritten to name their bucket, after
+// which reordering or growing the pool doesn't lose it.
+func TestAdoptLegacyKeys(t *testing.T) {
+	t.Parallel()
+	tr := newTree(t)
+	ctx := context.Background()
+	first, second := mustLocal(t), mustLocal(t)
+	before := service.NewBlobService(tr.s.db, first, 1<<20, 0)
+	var hashes []string
+	for i := range 5 {
+		content := fmt.Sprint("legacy ", i)
+		sum := sha256.Sum256([]byte(content))
+		h := hex.EncodeToString(sum[:])
+		if _, _, err := before.Upload(ctx, tr.library, h, int64(len(content)), strings.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, h)
+	}
+
+	pool, err := storage.NewPool([]storage.Member{{Name: "first", Store: first, Writable: true}, {Name: "second", Store: second, Writable: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := service.NewBlobService(tr.s.db, pool, 1<<20, 0)
+	n, err := after.AdoptLegacyKeys(ctx, pool.LegacyPrefix())
+	if err != nil || n != 5 {
+		t.Fatalf("adopted %d keys (%v), want 5", n, err)
+	}
+	if n, _ := after.AdoptLegacyKeys(ctx, pool.LegacyPrefix()); n != 0 {
+		t.Fatalf("second run adopted %d keys, want none", n)
+	}
+
+	// Now the pool may list its buckets in any order.
+	reordered, _ := storage.NewPool([]storage.Member{{Name: "second", Store: second, Writable: true}, {Name: "first", Store: first, Writable: true}})
+	read := service.NewBlobService(tr.s.db, reordered, 1<<20, 0)
+	for i, h := range hashes {
+		c, err := read.LibraryBlob(ctx, tr.library, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(c.Chunks[0].Key, "store/first/") {
+			t.Fatalf("key %q doesn't name its bucket", c.Chunks[0].Key)
+		}
+		got, err := io.ReadAll(read.Reader(ctx, c))
+		if err != nil || string(got) != fmt.Sprint("legacy ", i) {
+			t.Fatalf("read %q, %v", got, err)
+		}
+	}
+}

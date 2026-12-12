@@ -35,6 +35,11 @@ func newFileVersion(db *gorm.DB, opts ...gen.DOOption) fileVersion {
 	_fileVersion.DeviceID = field.NewField(tableName, "device_id")
 	_fileVersion.CreatedAt = field.NewTime(tableName, "created_at")
 	_fileVersion.Seq = field.NewInt64(tableName, "seq")
+	_fileVersion.SquashedAt = field.NewTime(tableName, "squashed_at")
+	_fileVersion.SquashedInto = field.NewField(tableName, "squashed_into")
+	_fileVersion.VerifiedAt = field.NewTime(tableName, "verified_at")
+	_fileVersion.ContentOK = field.NewBool(tableName, "content_ok")
+	_fileVersion.VerifyLeaseUntil = field.NewTime(tableName, "verify_lease_until")
 
 	_fileVersion.fillFieldMap()
 
@@ -44,15 +49,20 @@ func newFileVersion(db *gorm.DB, opts ...gen.DOOption) fileVersion {
 type fileVersion struct {
 	fileVersionDo fileVersionDo
 
-	ALL         field.Asterisk
-	ID          field.Field
-	FileID      field.Field
-	Size        field.Int64
-	ContentHash field.String
-	Mtime       field.Time
-	DeviceID    field.Field
-	CreatedAt   field.Time
-	Seq         field.Int64
+	ALL              field.Asterisk
+	ID               field.Field
+	FileID           field.Field
+	Size             field.Int64
+	ContentHash      field.String
+	Mtime            field.Time
+	DeviceID         field.Field
+	CreatedAt        field.Time
+	Seq              field.Int64
+	SquashedAt       field.Time
+	SquashedInto     field.Field
+	VerifiedAt       field.Time
+	ContentOK        field.Bool
+	VerifyLeaseUntil field.Time
 
 	fieldMap map[string]field.Expr
 }
@@ -77,6 +87,11 @@ func (f *fileVersion) updateTableName(table string) *fileVersion {
 	f.DeviceID = field.NewField(table, "device_id")
 	f.CreatedAt = field.NewTime(table, "created_at")
 	f.Seq = field.NewInt64(table, "seq")
+	f.SquashedAt = field.NewTime(table, "squashed_at")
+	f.SquashedInto = field.NewField(table, "squashed_into")
+	f.VerifiedAt = field.NewTime(table, "verified_at")
+	f.ContentOK = field.NewBool(table, "content_ok")
+	f.VerifyLeaseUntil = field.NewTime(table, "verify_lease_until")
 
 	f.fillFieldMap()
 
@@ -103,7 +118,7 @@ func (f *fileVersion) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (f *fileVersion) fillFieldMap() {
-	f.fieldMap = make(map[string]field.Expr, 8)
+	f.fieldMap = make(map[string]field.Expr, 13)
 	f.fieldMap["id"] = f.ID
 	f.fieldMap["file_id"] = f.FileID
 	f.fieldMap["size"] = f.Size
@@ -112,6 +127,11 @@ func (f *fileVersion) fillFieldMap() {
 	f.fieldMap["device_id"] = f.DeviceID
 	f.fieldMap["created_at"] = f.CreatedAt
 	f.fieldMap["seq"] = f.Seq
+	f.fieldMap["squashed_at"] = f.SquashedAt
+	f.fieldMap["squashed_into"] = f.SquashedInto
+	f.fieldMap["verified_at"] = f.VerifiedAt
+	f.fieldMap["content_ok"] = f.ContentOK
+	f.fieldMap["verify_lease_until"] = f.VerifyLeaseUntil
 }
 
 func (f fileVersion) clone(db *gorm.DB) fileVersion {

@@ -65,6 +65,10 @@ root_id=$(jq -r '.libraries[0].root_directory_id' <<<"$libs")
 empty_hash=$(jq -r .empty_directory_hash <<<"$proto")
 new_id() { tr '[:upper:]' '[:lower:]' <<<"$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)"; }
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# The server refuses versions of one file from one device closer together
+# than this (PROTOCOL.md §13.6); pace waits it out.
+min_interval_ms=$(jq -r .min_version_interval_ms <<<"$proto")
+pace() { sleep "$(awk "BEGIN { print ($min_interval_ms + 150) / 1000 }")"; }
 
 # ── Phase 2: content ──
 # upload FILE EXPECTED_STATUS -> prints the body
@@ -110,9 +114,11 @@ call POST "$lib/files" 201 "{\"id\":\"$file_id\",\"parent_id\":\"$dir_id\",\"nam
 
 v2=$(new_id)
 v2_body="{\"id\":\"$v2\",\"size\":3,\"content_hash\":\"$hash2\",\"mtime\":\"$now\",\"parent_version_ids\":[\"$v1\"]}"
+pace
 err=$(call POST "$lib/files/$file_id/versions" 409 "$v2_body" "$access")
 [[ $(jq -r .code <<<"$err") == content_missing ]] || fail "a version needs its content uploaded first: $err"
 upload "$WORK/two" 201 > /dev/null
+pace
 ver=$(call POST "$lib/files/$file_id/versions" 201 "$v2_body" "$access")
 [[ $(jq -r '.file.heads | length' <<<"$ver") == 1 ]] || fail "new version should replace its parent as the only head: $ver"
 [[ $(jq -r .seq <<<"$ver") == 3 ]] || fail "expected the third event in the library: $ver"
@@ -181,5 +187,54 @@ stars=$(call GET "/stars?library_id=$library_id" 200 "" "$web_access")
 [[ $(jq -r '.stars[0].path[0].id' <<<"$stars") == "$root_id" ]] || fail "star path doesn't start at the root: $stars"
 DEVICE= call DELETE "$lib/files/$file_id/star" 204 "" "$web_access" > /dev/null
 [[ $(call GET /stars 200 "" "$web_access" | jq '.stars | length') == 1 ]] || fail "unstar didn't stick"
+
+# ── Phase 4: chunked versions, squashing, version pacing ──
+[[ $(jq -r .chunk_scheme <<<"$proto") == gosync-fastcdc-v1 ]] || fail "unexpected chunk scheme: $proto"
+# A 6 MiB file as three chunks (real clients cut with FastCDC; the server
+# only checks that the chunks exist and add up).
+head -c $((6 << 20)) /dev/urandom > "$WORK/chunked"
+# slice FILE SKIP_MIB COUNT_MIB OUT (dd, not tail | head: under pipefail a
+# reader that stops early kills the script with SIGPIPE)
+slice() { dd if="$1" of="$4" bs=1048576 skip="$2" count="$3" 2> /dev/null; }
+slice "$WORK/chunked" 0 2 "$WORK/c0"
+slice "$WORK/chunked" 2 3 "$WORK/c1"
+slice "$WORK/chunked" 5 1 "$WORK/c2"
+chunks="["
+for c in c0 c1 c2; do
+  upload "$WORK/$c" 201 > /dev/null
+  chunks+="{\"hash\":\"$(sha "$WORK/$c")\",\"size\":$(wc -c < "$WORK/$c" | tr -d ' ')},"
+done
+chunks="${chunks%,}]"
+chunked_id=$(new_id)
+c1v=$(new_id)
+call POST "$lib/files" 201 "{\"id\":\"$chunked_id\",\"parent_id\":\"$dir_id\",\"name\":\"chunked.bin\",\"version\":{\"id\":\"$c1v\",\"size\":$((6 << 20)),\"content_hash\":\"$(sha "$WORK/chunked")\",\"mtime\":\"$now\",\"chunks\":$chunks}}" "$access" > /dev/null
+list=$(call GET "$lib/files/$chunked_id/versions/$c1v/chunks" 200 "" "$access")
+[[ $(jq -r '[.chunks[].offset] | join(",")' <<<"$list") == "0,$((2 << 20)),$((5 << 20))" ]] || fail "unexpected chunk list: $list"
+download "/files/$chunked_id/content" 200 "$WORK/got"
+[[ $(sha "$WORK/got") == "$(sha "$WORK/chunked")" ]] || fail "chunked download doesn't match the upload"
+download "/files/$chunked_id/content" 206 "$WORK/got" -H "Range: bytes=$(((2 << 20) - 2))-$(((2 << 20) + 1))"
+dd if="$WORK/chunked" of="$WORK/want" bs=1 skip=$(((2 << 20) - 2)) count=4 2> /dev/null
+cmp -s "$WORK/got" "$WORK/want" \
+  || fail "ranged download across a chunk boundary is wrong"
+download "/blobs/$(sha "$WORK/c1")" 200 "$WORK/got"
+[[ $(sha "$WORK/got") == "$(sha "$WORK/c1")" ]] || fail "chunk download doesn't match"
+
+# Too soon after the last version: 429 with when to retry.
+printf 'edited' > "$WORK/edited"
+upload "$WORK/edited" 201 > /dev/null
+c2v=$(new_id)
+edit_body="{\"id\":\"$c2v\",\"size\":6,\"content_hash\":\"$(sha "$WORK/edited")\",\"mtime\":\"$now\",\"parent_version_ids\":[\"$c1v\"],\"squash\":true}"
+if (( min_interval_ms > 0 )); then
+  err=$(call POST "$lib/files/$chunked_id/versions" 429 "$edit_body" "$access")
+  [[ $(jq -r .details.reason <<<"$err") == version_rate ]] || fail "expected the version-rate limit: $err"
+  pace
+fi
+# Squashing replaces the device's own recent version instead of adding one.
+ver=$(call POST "$lib/files/$chunked_id/versions" 201 "$edit_body" "$access")
+[[ $(jq -r .squashed_version_id <<<"$ver") == "$c1v" ]] || fail "version wasn't squashed: $ver"
+hist=$(call GET "$lib/files/$chunked_id/versions" 200 "" "$access")
+[[ $(jq -r '[.versions[].id] | join(",")' <<<"$hist") == "$c2v" ]] || fail "history should hold only the new version: $hist"
+err=$(call GET "$lib/files/$chunked_id/versions/$c1v/content" 410 "" "$access")
+[[ $(jq -r .details.squashed_into <<<"$err") == "$c2v" ]] || fail "squashed version should point at its replacement: $err"
 
 echo "smoke test passed against $BASE"

@@ -265,7 +265,12 @@ func TestRandomClientsConverge(t *testing.T) {
 			if modes["events"] == 0 || modes["merkle"] == 0 {
 				t.Errorf("sync modes used: %v; want both events and merkle", modes)
 			}
-			t.Logf("%d writes, %d rejected, syncs %v", writes, rejected, modes)
+			var squashed int64
+			w.srv.DB.Raw(`SELECT count(*) FROM file_versions WHERE squashed_at IS NOT NULL`).Scan(&squashed)
+			t.Logf("%d writes, %d rejected, %d versions squashed, syncs %v", writes, rejected, squashed, modes)
+			if squashed == 0 {
+				t.Error("no edit was squashed: the test isn't exercising squashing")
+			}
 			if writes < 100 {
 				t.Errorf("only %d successful writes (%d rejected): the test isn't exercising much", writes, rejected)
 			}

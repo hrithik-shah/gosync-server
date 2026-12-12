@@ -247,7 +247,7 @@ paths:
     get:
       tags: [libraries]
       operationId: listLibraries
-      description: Phase 1 returns the caller's single default library. Creation arrives in Phase 5.2.
+      description: Phase 1 returns the caller's single default library. Creation arrives in Phase 6.2.
       responses:
         '200':
           description: OK
@@ -454,8 +454,9 @@ paths:
       description: |
         Creates a file and its first version (no parents). Emits `file_created`.
 
-        The version's content must already be uploaded to this library
-        (PROTOCOL.md §10); otherwise `409 content_missing` with `details.missing`.
+        The version's content (every chunk, when it has a chunk list) must
+        already be uploaded to this library (PROTOCOL.md §10, §13); otherwise
+        `409 content_missing` with every missing hash in `details.missing`.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       requestBody:
@@ -586,8 +587,20 @@ paths:
 
         Emits `version_created`. Not allowed on a deleted file (`409 file_deleted`).
 
-        The content must already be uploaded to this library (PROTOCOL.md §10);
-        otherwise `409 content_missing` with `details.missing`.
+        The content (every chunk, when it has a chunk list) must already be
+        uploaded to this library (PROTOCOL.md §10, §13); otherwise
+        `409 content_missing` with every missing hash in `details.missing`.
+
+        `squash: true` asks to replace the single parent instead of adding to
+        the history (PROTOCOL.md §13.5). If the rules allow it, the parent is
+        squashed and `squashed_version_id` names it; otherwise the version is
+        created normally. A parent that was squashed stands for the versions
+        it was derived from, so `parent_version_ids` in the response never
+        names a squashed version.
+
+        A device may not add versions of one file faster than
+        `min_version_interval_ms` (`429 rate_limited` with `Retry-After`,
+        `details.reason: version_rate`; PROTOCOL.md §13.6).
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       requestBody:
@@ -611,10 +624,13 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/RateLimited' }
     get:
       tags: [versions]
       operationId: listVersions
-      description: All versions of the file (the full DAG), newest first.
+      description: |
+        The file's versions (its DAG), newest first. Squashed versions are left
+        out (PROTOCOL.md §13.5); `GET /versions/{id}` still answers for them.
       parameters:
         - $ref: '#/components/parameters/Cursor'
         - name: limit
@@ -650,6 +666,9 @@ paths:
     get:
       tags: [versions]
       operationId: getVersion
+      description: |
+        One version, squashed ones included: a squashed version has
+        `squashed_into`.
       responses:
         '400': { $ref: '#/components/responses/BadRequest' }
         '200':
@@ -763,6 +782,26 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+    get:
+      tags: [content]
+      operationId: downloadBlob
+      summary: Download one chunk
+      description: |
+        Serves content this library holds, by its hash: one chunk of a
+        version's chunk list (PROTOCOL.md §13.2). Readers may fetch it. Content
+        the library doesn't hold answers `404 not_found`, whoever else holds it.
+        Supports `Range` and `If-None-Match` like the version download.
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200': { $ref: '#/components/responses/Content' }
+        '206': { $ref: '#/components/responses/PartialContent' }
+        '304': { $ref: '#/components/responses/NotModified' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '416': { $ref: '#/components/responses/RangeNotSatisfiable' }
 
   /libraries/{library_id}/files/{file_id}/content:
     parameters:
@@ -806,8 +845,9 @@ paths:
       summary: Download one version's content
       description: |
         Serves the version's bytes. Versions created before Phase 2 have no
-        stored content and answer `404 not_found`. See PROTOCOL.md §10.3 for
-        `Range`, `If-Range` and `If-None-Match`.
+        stored content and answer `404 not_found`; squashed versions answer
+        `410 version_squashed`. See PROTOCOL.md §10.3 for `Range`, `If-Range`
+        and `If-None-Match`.
       parameters:
         - $ref: '#/components/parameters/Range'
         - $ref: '#/components/parameters/IfRange'
@@ -819,7 +859,32 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/VersionSquashed' }
         '416': { $ref: '#/components/responses/RangeNotSatisfiable' }
+
+  /libraries/{library_id}/files/{file_id}/versions/{version_id}/chunks:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+      - $ref: '#/components/parameters/VersionId'
+    get:
+      tags: [content]
+      operationId: getVersionChunks
+      summary: A version's chunk list
+      description: |
+        The chunks that make up the version, in file order (PROTOCOL.md §13.2).
+        Fetch the ones you don't have with `GET /blobs/{hash}`. Versions
+        uploaded whole have one chunk, whose hash is `content_hash`.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VersionChunks' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/VersionSquashed' }
 
   /libraries/{library_id}/files/{file_id}/versions/{version_id}/download-link:
     parameters:
@@ -844,6 +909,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/VersionSquashed' }
 
   /downloads/{token}:
     parameters:
@@ -1203,6 +1269,11 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    VersionSquashed:
+      description: '`version_squashed`: a newer version from the same device replaced this one and its content is gone; `details.squashed_into` names it (PROTOCOL.md §13.5)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     RateLimited:
       description: '`rate_limited`'
       headers:
@@ -1492,7 +1563,9 @@ components:
         parent_version_ids:
           type: array
           items: { $ref: '#/components/schemas/UUID' }
-          description: Empty only for the file's first version.
+          description: |
+            Empty for the file's first version, and for a version that squashed
+            it. Never names a squashed version.
         size: { type: integer, format: int64, minimum: 0 }
         content_hash: { $ref: '#/components/schemas/Hash' }
         mtime:
@@ -1507,6 +1580,9 @@ components:
         seq:
           allOf: [{ $ref: '#/components/schemas/Seq' }]
           description: Seq of the event that created this version.
+        squashed_into:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          description: Only on a squashed version (PROTOCOL.md §13.5) — the version that replaced it.
     NewVersion:
       type: object
       required: [id, size, content_hash, mtime]
@@ -1519,8 +1595,42 @@ components:
           description: Must equal the uploaded content's size.
         content_hash:
           allOf: [{ $ref: '#/components/schemas/Hash' }]
-          description: SHA-256 of the file's bytes, uploaded to this library first (PROTOCOL.md §10).
+          description: SHA-256 of the whole file's bytes (PROTOCOL.md §10).
         mtime: { type: string, format: date-time }
+        chunks:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/ChunkRef' }
+          description: |
+            The content as chunks in file order, each uploaded to this library
+            first (PROTOCOL.md §13.2). Sizes must add up to `size`; a file of
+            `size` bytes has at most `size / chunk_min_size + 1` chunks; a single
+            chunk's hash must be `content_hash`. Omitted: one chunk, the whole
+            file, uploaded under `content_hash`. Omit it for empty files.
+    ChunkRef:
+      type: object
+      required: [hash, size]
+      properties:
+        hash: { $ref: '#/components/schemas/Hash' }
+        size: { type: integer, format: int64, minimum: 1 }
+    VersionChunk:
+      type: object
+      required: [hash, size, offset]
+      properties:
+        hash: { $ref: '#/components/schemas/Hash' }
+        size: { type: integer, format: int64, minimum: 0 }
+        offset:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Where the chunk starts in the file.
+    VersionChunks:
+      type: object
+      required: [chunks]
+      properties:
+        chunks:
+          type: array
+          items: { $ref: '#/components/schemas/VersionChunk' }
     DownloadLink:
       type: object
       required: [url, expires_at]
@@ -1576,6 +1686,10 @@ components:
               uniqueItems: true
               items: { $ref: '#/components/schemas/UUID' }
               description: Versions of this file the new content was derived from.
+            squash:
+              type: boolean
+              default: false
+              description: Replace the single parent instead of adding to the history, when the rules allow (PROTOCOL.md §13.5).
     FileMutation:
       type: object
       required: [seq, file]
@@ -1595,6 +1709,9 @@ components:
         file:
           allOf: [{ $ref: '#/components/schemas/File' }]
           description: The file after the head update (check `conflict`).
+        squashed_version_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          description: Only when this version squashed its parent — the squashed version.
 
     # sync
     SyncPlanRequest:
@@ -1755,6 +1872,9 @@ components:
           items: { $ref: '#/components/schemas/UUID' }
           description: Full head set after this event.
         conflict: { type: boolean }
+        squashed_version_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          description: Only when this version squashed its parent. Drop that version from the history you show (PROTOCOL.md §13.5).
 
     SyncTreeRequest:
       type: object
@@ -1813,7 +1933,7 @@ components:
 
     ProtocolInfo:
       type: object
-      required: [api_version, merkle_scheme, empty_directory_hash, max_event_page, max_tree_batch, event_replay_threshold, max_file_size, max_missing_batch]
+      required: [api_version, merkle_scheme, empty_directory_hash, max_event_page, max_tree_batch, event_replay_threshold, max_file_size, max_missing_batch, chunk_scheme, chunk_min_size, chunk_avg_size, chunk_max_size, min_version_interval_ms, max_squash_window_seconds]
       properties:
         api_version: { type: string, example: '1' }
         merkle_scheme: { type: string, example: gosync-merkle-v1 }
@@ -1833,3 +1953,20 @@ components:
           type: integer
           description: Most hashes per `POST /blobs/missing`.
           example: 1000
+        chunk_scheme:
+          type: string
+          description: The chunking every client must use (PROTOCOL.md §13.1).
+          example: gosync-fastcdc-v1
+        chunk_min_size: { type: integer, example: 262144 }
+        chunk_avg_size: { type: integer, example: 1048576 }
+        chunk_max_size: { type: integer, example: 4194304 }
+        min_version_interval_ms:
+          type: integer
+          format: int64
+          description: Least time between two versions of one file from one device; 0 means no limit (PROTOCOL.md §13.6).
+          example: 2000
+        max_squash_window_seconds:
+          type: integer
+          format: int64
+          description: Oldest a version may be and still be squashed (PROTOCOL.md §13.5).
+          example: 86400

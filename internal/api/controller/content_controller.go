@@ -72,6 +72,42 @@ func (c *ContentController) Upload(w http.ResponseWriter, r *http.Request) error
 	return httputil.WriteJSON(w, createdStatus(created), blob)
 }
 
+// VersionChunks handles
+// GET /libraries/{library_id}/files/{file_id}/versions/{version_id}/chunks.
+func (c *ContentController) VersionChunks(w http.ResponseWriter, r *http.Request) error {
+	fileID, err := httputil.ParseUUIDParam(r, "file_id")
+	if err != nil {
+		return err
+	}
+	versionID, err := httputil.ParseUUIDParam(r, "version_id")
+	if err != nil {
+		return err
+	}
+	out, err := c.blobs.VersionChunks(r.Context(), middleware.MustLibraryID(r), fileID, versionID)
+	if err != nil {
+		return err
+	}
+	// A version's chunks never change.
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	return httputil.WriteJSON(w, http.StatusOK, out)
+}
+
+// DownloadBlob handles GET /libraries/{library_id}/blobs/{hash}: one
+// chunk, so clients fetch only the chunks they lack (PROTOCOL.md §13.2).
+func (c *ContentController) DownloadBlob(w http.ResponseWriter, r *http.Request) error {
+	hash := chi.URLParam(r, "hash")
+	if !hashPattern.MatchString(hash) {
+		return apperror.BadRequest("hash must be 64 lowercase hex characters").
+			WithDetail("field", "hash").WithDetail("rule", "format")
+	}
+	content, err := c.blobs.LibraryBlob(r.Context(), middleware.MustLibraryID(r), hash)
+	if err != nil {
+		return err
+	}
+	// Content addressed by its hash never changes.
+	return c.serve(w, r, content, "private, max-age=31536000, immutable")
+}
+
 // DownloadFile handles GET /libraries/{library_id}/files/{file_id}/content.
 func (c *ContentController) DownloadFile(w http.ResponseWriter, r *http.Request) error {
 	fileID, err := httputil.ParseUUIDParam(r, "file_id")

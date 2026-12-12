@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -28,6 +29,8 @@ type Server struct {
 	API        *APIClient
 	Sync       *service.SyncService
 	Blobs      *service.BlobService
+	Files      *service.FileService
+	Broker     *service.Broker
 	StorageDir string
 }
 
@@ -42,23 +45,55 @@ func WithLimits(maxFileSize, quota int64) func(*router.Deps) {
 
 // NewServer starts the real router, wired as cmd/server wires it, on a
 // new database. opts can adjust the dependencies first.
-func NewServer(t *testing.T, opts ...func(*router.Deps)) *Server {
+func NewServer(t testing.TB, opts ...func(*router.Deps)) *Server {
 	t.Helper()
 	return NewServerWithReadTimeout(t, 0, opts...)
 }
 
 // NewServerWithReadTimeout is NewServer with the http.Server's
 // ReadTimeout set, as cmd/server sets it, for tests of long requests.
-func NewServerWithReadTimeout(t *testing.T, readTimeout time.Duration, opts ...func(*router.Deps)) *Server {
+func NewServerWithReadTimeout(t testing.TB, readTimeout time.Duration, opts ...func(*router.Deps)) *Server {
 	t.Helper()
-	db := NewDB(t)
+	db, _ := NewDBWithURL(t)
+	return newInstance(t, db, "", t.TempDir(), readTimeout, opts...)
+}
+
+// NewCluster starts n server instances that share one database and one
+// content directory, as replicas behind a load balancer would, each with
+// its own broker and live-update listener (service.ListenHeads).
+func NewCluster(t testing.TB, n int, opts ...func(*router.Deps)) []*Server {
+	t.Helper()
+	db, url := NewDBWithURL(t)
+	dir := t.TempDir()
+	out := make([]*Server, n)
+	for i := range out {
+		out[i] = newInstance(t, db, url, dir, 0, opts...)
+	}
+	return out
+}
+
+// newInstance wires one server instance as cmd/server does. With a
+// databaseURL it also listens for other instances' writes.
+func newInstance(t testing.TB, db *gorm.DB, databaseURL, dir string, readTimeout time.Duration, opts ...func(*router.Deps)) *Server {
+	t.Helper()
 	broker := service.NewBroker()
 	libraries := service.NewLibraryService(db, 0)
 	syncSvc := service.NewSyncService(db, broker)
-	dir := t.TempDir()
 	store, err := storage.NewLocal(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if databaseURL != "" {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			service.ListenHeads(ctx, databaseURL, db, broker)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
 	}
 	deps := router.Deps{
 		DB: db,
@@ -77,6 +112,7 @@ func NewServerWithReadTimeout(t *testing.T, readTimeout time.Duration, opts ...f
 		Blobs:                     service.NewBlobService(db, store, 64<<20, 0),
 		JWTSecret:                 JWTSecret,
 		Logger:                    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Limits:                    service.NewRateLimits(db),
 		AuthRateLimitBurst:        1000,
 		AuthRateLimitPerMinute:    1000,
 		RefreshRateLimitBurst:     1000,
@@ -91,7 +127,7 @@ func NewServerWithReadTimeout(t *testing.T, readTimeout time.Duration, opts ...f
 	// Watch streams outlive requests; end them before the server closes.
 	t.Cleanup(srv.Close)
 	t.Cleanup(broker.Close)
-	return &Server{DB: db, URL: srv.URL, API: NewAPIClient(t, srv.URL), Sync: syncSvc, Blobs: deps.Blobs, StorageDir: dir}
+	return &Server{DB: db, URL: srv.URL, API: NewAPIClient(t, srv.URL), Sync: syncSvc, Blobs: deps.Blobs, Files: deps.Files, Broker: broker, StorageDir: dir}
 }
 
 // User is a registered, logged-in test user.
@@ -108,7 +144,7 @@ const Password = "correct horse battery"
 
 // SignUp registers and logs in a user, and looks up their default
 // library and its root directory.
-func (s *Server) SignUp(t *testing.T, email string) User {
+func (s *Server) SignUp(t testing.TB, email string) User {
 	t.Helper()
 	var reg payload.RegisterResponse
 	s.API.Do(Request{Method: "POST", Path: "/auth/register",
@@ -128,7 +164,7 @@ func (s *Server) SignUp(t *testing.T, email string) User {
 }
 
 // AddDevice registers a new device for the user and returns its ID.
-func (s *Server) AddDevice(t *testing.T, u User, name string) string {
+func (s *Server) AddDevice(t testing.TB, u User, name string) string {
 	t.Helper()
 	id := uuid.NewString()
 	s.API.Do(Request{Method: "POST", Path: "/devices", Token: u.Access,
