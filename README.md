@@ -105,6 +105,10 @@ Integration tests create a fresh database for each test on the Postgres at
   PROTOCOL.md. Several of them make random edits, offline and concurrently,
   and must end with identical trees. One test splits them across two
   server instances while every background job also runs on both.
+  `internal/testclient/refclient` drives the reference client over stdin
+  and stdout, one JSON command per line, so clients in other languages
+  (the macOS client's integration tests) can check that they converge with
+  it on a real server.
 
 ## Layout
 

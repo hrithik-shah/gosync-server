@@ -125,7 +125,7 @@ The server checks these in order:
 | 5 | `head_seq − cursor_seq > K` (`event_replay_threshold`) | `merkle` |
 | 6 | otherwise | `events` |
 
-A fresh client sends `cursor_seq = 0` and `root_hash = empty_directory_hash`.
+A fresh client sends `cursor_seq = 0` and `root_hash = empty_directory_hash`. A client that gets a `mode` it doesn't know does a Merkle walk, which is always correct.
 
 Row 2 is a safety net. A client whose cursor equals `head_seq` has, by definition, applied every event, so a hash mismatch means its local state has drifted: it broke §3.3, it has a bug in applying events, or its local store is corrupt. Replaying events can't fix that, so the server sends it to a Merkle walk. Row 2 catches the drift only once the client has caught up to `head_seq`, so it doesn't replace §3.3.
 
@@ -285,6 +285,7 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 
 - `/api/v1` changes are additive only: new optional request fields, new response fields, new event types and new error codes.
 - Clients MUST ignore unknown response fields and unknown event types (§3.2).
+- Fields whose set of values can grow (`Event.type`, `SyncPlanResponse.mode`) are open enums in the contract: the known values, or any other string. Clients generated from it then still decode responses holding a value added later. Error `code` is a plain string for the same reason.
 - A change to the hash encoding is a new `merkle_scheme`, advertised in `/meta/protocol`. It never changes `v1` silently.
 - **Phase 2 made one deliberate break**, before any client shipped: a version can only be created once its content is uploaded (§10), so a Phase 1 client that sends metadata alone now gets `409 content_missing`. `content_hash` must now be the real SHA-256 of the bytes. Versions created before Phase 2 keep working for sync but have no content to download.
 

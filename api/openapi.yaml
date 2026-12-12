@@ -1729,8 +1729,12 @@ components:
       required: [mode, head_seq, root_hash, min_retained_seq]
       properties:
         mode:
-          type: string
-          enum: [up_to_date, events, merkle]
+          # An open enum, like Event.type: a client that gets a mode it
+          # doesn't know falls back to a Merkle walk (PROTOCOL.md §4.1).
+          anyOf:
+            - type: string
+              enum: [up_to_date, events, merkle]
+            - type: string
         head_seq: { $ref: '#/components/schemas/Seq' }
         root_hash: { $ref: '#/components/schemas/Hash' }
         min_retained_seq: { $ref: '#/components/schemas/Seq' }
@@ -1751,19 +1755,23 @@ components:
       properties:
         seq: { $ref: '#/components/schemas/Seq' }
         type:
-          type: string
-          enum:
-            - dir_created
-            - dir_renamed
-            - dir_moved
-            - dir_deleted
-            - dir_restored
-            - file_created
-            - file_renamed
-            - file_moved
-            - file_deleted
-            - file_restored
-            - version_created
+          # An open enum: the known types, or any other string. Generated
+          # clients then still decode a page holding a type added later.
+          anyOf:
+            - type: string
+              enum:
+                - dir_created
+                - dir_renamed
+                - dir_moved
+                - dir_deleted
+                - dir_restored
+                - file_created
+                - file_renamed
+                - file_moved
+                - file_deleted
+                - file_restored
+                - version_created
+            - type: string
           description: |
             Clients must ignore event types they don't recognize (and then
             Merkle-sync the affected subtree if they need it). New types may be added
@@ -1777,6 +1785,7 @@ components:
           description: |
             Shape is determined by `type` (listed as `anyOf` because some shapes
             overlap, e.g. `DirRestoredPayload` also satisfies `DirCreatedPayload`).
+            The last alternative, any object, is for event types added later.
           anyOf:
             - $ref: '#/components/schemas/DirCreatedPayload'
             - $ref: '#/components/schemas/DirRenamedPayload'
@@ -1789,6 +1798,8 @@ components:
             - $ref: '#/components/schemas/FileDeletedPayload'
             - $ref: '#/components/schemas/FileRestoredPayload'
             - $ref: '#/components/schemas/VersionCreatedPayload'
+            - type: object
+              additionalProperties: true
 
     DirCreatedPayload:
       type: object
