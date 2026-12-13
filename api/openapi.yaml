@@ -242,6 +242,50 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /devices/{device_id}/push-tokens/{kind}:
+    parameters:
+      - $ref: '#/components/parameters/DeviceIdPath'
+      - name: kind
+        in: path
+        required: true
+        description: |
+          What the push wakes (PROTOCOL.md §15): `fileprovider`, a PushKit File Provider
+          token, wakes the File Provider extension; `app`, a remote-notification token,
+          sends the app a silent notification.
+        schema: { type: string, enum: [fileprovider, app] }
+    put:
+      tags: [devices]
+      operationId: setPushToken
+      summary: Register the device's APNs token of one kind
+      description: |
+        Replaces the device's token of this kind. A token registered for another of the
+        user's devices moves to this one, since it belongs to the app install. The server
+        pushes to the device when a library it can read changes on another device. A
+        server without APNs configured stores the token and sends nothing.
+        A revoked device gets `403 device_revoked`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PushTokenRequest' }
+      responses:
+        '204': { description: Stored }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [devices]
+      operationId: deletePushToken
+      summary: Stop pushes of one kind to the device
+      description: Deleting a token that isn't registered succeeds. Revoking a device deletes its tokens.
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   # ───────────────────────────── libraries ─────────────────────────────
   /libraries:
     get:
@@ -1437,6 +1481,22 @@ components:
         sync_states:
           type: array
           items: { $ref: '#/components/schemas/DeviceSyncState' }
+    PushTokenRequest:
+      type: object
+      required: [token, environment]
+      properties:
+        token:
+          type: string
+          pattern: '^[0-9a-fA-F]+$'
+          minLength: 16
+          maxLength: 400
+          description: The APNs device token, in hex, as the device got it.
+        environment:
+          type: string
+          enum: [sandbox, production]
+          description: |
+            The APNs environment the token was issued for: `sandbox` for development
+            builds, `production` for TestFlight and the App Store.
     DeviceSyncState:
       type: object
       required: [library_id, acked_seq, root_hash]

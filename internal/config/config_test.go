@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,9 @@ func TestValidateForServer(t *testing.T) {
 		{"zero blob GC grace", func(c *Config) { c.blobGCGrace = 0 }},
 		{"zero download link TTL", func(c *Config) { c.downloadLinkTTL = 0 }},
 		{"download links valid for days", func(c *Config) { c.downloadLinkTTL = 72 * time.Hour }},
+		{"APNs key without its ID", func(c *Config) { c.apnsKey, c.apnsTeamID, c.apnsTopic = "pem", "T", "app" }},
+		{"APNs topic without a key", func(c *Config) { c.apnsTopic = "app" }},
+		{"zero push interval", func(c *Config) { c.pushInterval = 0 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -143,5 +147,42 @@ func TestS3BucketLists(t *testing.T) {
 	}
 	if got := c.S3ReadOnlyBuckets(); len(got) != 1 || got[0] != "gosync-old" {
 		t.Errorf("S3ReadOnlyBuckets() = %q", got)
+	}
+}
+
+func TestLoadPushSettings(t *testing.T) {
+	if Defaults.PushEnabled() || Defaults.PushInterval() != 5*time.Second || Defaults.PushPollInterval() != time.Second {
+		t.Errorf("defaults: enabled %v, interval %v, poll %v", Defaults.PushEnabled(), Defaults.PushInterval(), Defaults.PushPollInterval())
+	}
+	// A key on one line, its line breaks written as \n.
+	t.Setenv("APNS_KEY", `-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----`)
+	t.Setenv("APNS_KEY_ID", "KEY")
+	t.Setenv("APNS_TEAM_ID", "TEAM")
+	t.Setenv("APNS_TOPIC", "dev.gosync.app")
+	t.Setenv("PUSH_INTERVAL", "10s")
+	if err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	c := Get()
+	if !c.PushEnabled() || string(c.APNSKey()) != "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----" ||
+		c.PushInterval() != 10*time.Second {
+		t.Errorf("key %q, interval %v", c.APNSKey(), c.PushInterval())
+	}
+
+	file := t.TempDir() + "/AuthKey.p8"
+	if err := os.WriteFile(file, []byte("from a file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APNS_KEY", "")
+	t.Setenv("APNS_KEY_FILE", file)
+	if err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(Get().APNSKey()); got != "from a file" {
+		t.Errorf("key from APNS_KEY_FILE = %q", got)
+	}
+	t.Setenv("APNS_KEY_FILE", file+".missing")
+	if err := Load(); err == nil {
+		t.Error("accepted a missing APNS_KEY_FILE")
 	}
 }

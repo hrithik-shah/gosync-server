@@ -20,6 +20,10 @@ quickly, and stores each file's full version history, conflicts included.
   it's up to date, it should replay the events since its last sync, or it
   should walk the Merkle tree to find the differences. A watch stream
   (Server-Sent Events) tells it when there's something new.
+- **Push:** iPhones can't hold a watch stream while suspended, so the
+  server pushes through APNs when a library changes, and the File Provider
+  extension syncs without the app opening. Pushes to a device are
+  coalesced to one every few seconds.
 - **Scaling:** server instances hold no state of their own. Run as many as
   you like behind a load balancer; they coordinate through Postgres.
 
@@ -66,6 +70,11 @@ docker compose --profile garage up -d --build --wait
 
 `S3_BUCKET` can list several buckets. New content is spread over them, and
 more can be added later without moving anything (PROTOCOL.md §14.5).
+
+**Push notifications:** set `APNS_KEY`, `APNS_KEY_ID`, `APNS_TEAM_ID` and
+`APNS_TOPIC` from an APNs key (.p8) in your Apple developer account and
+the iOS app's bundle ID. Without them, the server stores devices' push
+tokens and sends nothing (PROTOCOL.md §15).
 
 **With the web UI:** the top-level
 [gosync](https://github.com/hrithik-shah/gosync) repository runs this server
@@ -123,6 +132,7 @@ Integration tests create a fresh database for each test on the Postgres at
 | `internal/api/middleware` | Auth, devices, library access, rate limits, errors, request IDs |
 | `internal/merkle`, `internal/chunker` | The Merkle hash format and the content-defined chunker |
 | `internal/storage` | Content storage: local disk, S3, and a pool of buckets |
+| `internal/push` | The APNs client, and a fake APNs server for tests (`pushtest`) |
 | `internal/database/migrations` | SQL migrations (goose) |
 | `internal/testclient`, `internal/testutil` | The reference client, test servers, contract checks and invariants |
 | `deploy/garage` | The bundled Garage's config and setup script |

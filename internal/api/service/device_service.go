@@ -22,13 +22,14 @@ import (
 const lastSeenResolution = time.Minute
 
 type DeviceService struct {
+	db        *gorm.DB
 	q         *repository.Query
 	libraries *LibraryService
 	now       func() time.Time
 }
 
 func NewDeviceService(db *gorm.DB, libraries *LibraryService) *DeviceService {
-	return &DeviceService{q: repository.Use(db), libraries: libraries, now: func() time.Time { return time.Now().UTC() }}
+	return &DeviceService{db: db, q: repository.Use(db), libraries: libraries, now: func() time.Time { return time.Now().UTC() }}
 }
 
 // Create registers a device under the client-chosen ID. Repeating the
@@ -91,14 +92,19 @@ func (s *DeviceService) Get(ctx context.Context, userID, deviceID uuid.UUID) (dt
 	return s.find(ctx, userID, deviceID)
 }
 
-// Revoke marks one of the user's devices revoked. Revoking twice keeps
-// the first revocation time.
+// Revoke marks one of the user's devices revoked, and drops its push
+// tokens. Revoking twice keeps the first revocation time.
 func (s *DeviceService) Revoke(ctx context.Context, userID, deviceID uuid.UUID) error {
 	if _, err := s.find(ctx, userID, deviceID); err != nil {
 		return err
 	}
-	d := s.q.Device
-	_, err := d.WithContext(ctx).Where(d.ID.Eq(deviceID), d.RevokedAt.IsNull()).Update(d.RevokedAt, s.now())
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		d := repository.Use(tx).Device
+		if _, err := d.WithContext(ctx).Where(d.ID.Eq(deviceID), d.RevokedAt.IsNull()).Update(d.RevokedAt, s.now()); err != nil {
+			return err
+		}
+		return forgetDevice(tx, deviceID)
+	})
 	if err != nil {
 		return apperror.Internal("failed to revoke device", err)
 	}

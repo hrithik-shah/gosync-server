@@ -41,6 +41,13 @@ type PutSyncStateRequest struct {
 	RootHash string `json:"root_hash" validate:"required,sha256hex"`
 }
 
+// PutPushTokenRequest is a device's APNs token of one kind (PROTOCOL.md
+// §15).
+type PutPushTokenRequest struct {
+	Token       string `json:"token" validate:"required"`
+	Environment string `json:"environment" validate:"required,oneof=sandbox production"`
+}
+
 func FromDevice(d dto.Device) DeviceInfo {
 	states := make([]DeviceSyncStateInfo, len(d.SyncStates))
 	for i, s := range d.SyncStates {

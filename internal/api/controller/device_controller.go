@@ -3,21 +3,25 @@ package controller
 import (
 	"net/http"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"gosync/internal/api/apperror"
 	"gosync/internal/api/dto"
 	"gosync/internal/api/middleware"
 	"gosync/internal/api/payload"
 	"gosync/internal/api/service"
 	"gosync/internal/api/utils/httputil"
+	"gosync/internal/push"
 )
 
 type DeviceController struct {
 	devices *service.DeviceService
+	pushes  *service.PushService
 }
 
-func NewDeviceController(devices *service.DeviceService) *DeviceController {
-	return &DeviceController{devices: devices}
+func NewDeviceController(devices *service.DeviceService, pushes *service.PushService) *DeviceController {
+	return &DeviceController{devices: devices, pushes: pushes}
 }
 
 // Create handles POST /devices. A replay of an earlier create returns 200.
@@ -101,4 +105,51 @@ func (c *DeviceController) PutSyncState(w http.ResponseWriter, r *http.Request) 
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+// PutPushToken handles PUT /devices/{device_id}/push-tokens/{kind}.
+func (c *DeviceController) PutPushToken(w http.ResponseWriter, r *http.Request) error {
+	deviceID, kind, err := pushTokenParams(r)
+	if err != nil {
+		return err
+	}
+	var req payload.PutPushTokenRequest
+	if err := httputil.DecodeAndValidate(r, &req); err != nil {
+		return err
+	}
+	if !push.ValidToken(req.Token) {
+		return apperror.BadRequest("token must be an APNs device token in hex").
+			WithDetail("field", "token").WithDetail("rule", "apns_token")
+	}
+	if err := c.pushes.SetToken(r.Context(), middleware.MustUserID(r), deviceID, kind, req.Token, req.Environment); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// DeletePushToken handles DELETE /devices/{device_id}/push-tokens/{kind}.
+func (c *DeviceController) DeletePushToken(w http.ResponseWriter, r *http.Request) error {
+	deviceID, kind, err := pushTokenParams(r)
+	if err != nil {
+		return err
+	}
+	if err := c.pushes.DeleteToken(r.Context(), middleware.MustUserID(r), deviceID, kind); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func pushTokenParams(r *http.Request) (uuid.UUID, string, error) {
+	deviceID, err := httputil.ParseUUIDParam(r, "device_id")
+	if err != nil {
+		return uuid.Nil, "", err
+	}
+	kind := chi.URLParam(r, "kind")
+	if kind != push.KindFileProvider && kind != push.KindApp {
+		return uuid.Nil, "", apperror.BadRequest("kind must be fileprovider or app").
+			WithDetail("field", "kind").WithDetail("rule", "oneof")
+	}
+	return deviceID, kind, nil
 }

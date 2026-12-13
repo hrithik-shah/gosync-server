@@ -32,6 +32,9 @@ var Defaults = Config{
 	cookieSecure:    true,
 	downloadLinkTTL: 10 * time.Minute,
 
+	pushInterval:     5 * time.Second,
+	pushPollInterval: time.Second,
+
 	postgresHost:    "localhost",
 	postgresPort:    "5432",
 	postgresUser:    "postgres",

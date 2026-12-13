@@ -18,6 +18,7 @@ import (
 	"gosync/internal/api/service"
 	"gosync/internal/config"
 	"gosync/internal/database"
+	"gosync/internal/push"
 	"gosync/internal/storage"
 )
 
@@ -90,6 +91,20 @@ func run() error {
 		logger.Warn("COOKIE_SECURE=false: browser session cookies may be sent over plain HTTP")
 	}
 
+	pushes := service.NewPushService(db)
+	if cfg.PushEnabled() {
+		apns, err := push.New(push.Config{
+			KeyPEM: cfg.APNSKey(), KeyID: cfg.APNSKeyID(), TeamID: cfg.APNSTeamID(), Topic: cfg.APNSTopic(),
+		})
+		if err != nil {
+			return fmt.Errorf("APNS_KEY: %w", err)
+		}
+		pushes.SetSender(apns, cfg.PushInterval())
+		slog.Info("push notifications: on", "topic", cfg.APNSTopic(), "interval", cfg.PushInterval().String())
+	} else {
+		slog.Info("push notifications: off (APNS_KEY is not set)")
+	}
+
 	files := service.NewFileService(db, broker)
 	files.SetVersionRules(cfg.MinVersionInterval(), cfg.MaxSquashWindow())
 
@@ -107,6 +122,7 @@ func run() error {
 		Stars:       service.NewStarService(db),
 		Sync:        syncSvc,
 		Blobs:       blobs,
+		Pushes:      pushes,
 		Limits:      service.NewRateLimits(db),
 		JWTSecret:   cfg.JWTSecret(),
 		Logger:      logger,
@@ -120,6 +136,9 @@ func run() error {
 	go syncSvc.RunPruner(ctx, cfg.EventPruneInterval(), cfg.EventRetentionCount(), cfg.EventRetentionAge())
 	go blobs.RunGC(ctx, cfg.BlobGCInterval(), cfg.BlobGCGrace())
 	go blobs.RunVerifier(ctx, cfg.ContentVerifyInterval(), cfg.ContentVerifyRate())
+	if cfg.PushEnabled() {
+		go pushes.RunSender(ctx, cfg.PushPollInterval())
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port(),

@@ -10,4 +10,6 @@ func DeviceRoutes(r *AppRouter, deviceCtrl *controller.DeviceController) {
 	r.Get("/{device_id}", deviceCtrl.Get)
 	r.Delete("/{device_id}", deviceCtrl.Revoke)
 	r.Put("/{device_id}/sync-state", deviceCtrl.PutSyncState)
+	r.Put("/{device_id}/push-tokens/{kind}", deviceCtrl.PutPushToken)
+	r.Delete("/{device_id}/push-tokens/{kind}", deviceCtrl.DeletePushToken)
 }

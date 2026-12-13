@@ -75,6 +75,9 @@ type Deps struct {
 	Stars       *service.StarService
 	Sync        *service.SyncService
 	Blobs       *service.BlobService // file content; also checked by /ready
+	// Pushes stores push tokens; nil makes one that stores them and sends
+	// nothing.
+	Pushes *service.PushService
 
 	JWTSecret string
 	Logger    *slog.Logger
@@ -153,7 +156,10 @@ func New(d Deps) http.Handler {
 	refreshRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("refresh", d.RefreshRateLimitBurst, d.RefreshRateLimitPerMinute))
 
 	authCtrl := controller.NewAuthController(d.Auth, !d.InsecureCookies)
-	deviceCtrl := controller.NewDeviceController(d.Devices)
+	if d.Pushes == nil {
+		d.Pushes = service.NewPushService(d.DB)
+	}
+	deviceCtrl := controller.NewDeviceController(d.Devices, d.Pushes)
 	libraryCtrls := libraryControllers{
 		library:   controller.NewLibraryController(d.Libraries),
 		directory: controller.NewDirectoryController(d.Directories),

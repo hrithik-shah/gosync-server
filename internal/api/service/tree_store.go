@@ -86,6 +86,9 @@ func (s treeStore) write(ctx context.Context, libraryID uuid.UUID, deviceID *uui
 			if err := tx.Exec(`UPDATE libraries SET event_seq = ? WHERE id = ?`, w.seq, libraryID).Error; err != nil {
 				return err
 			}
+			if err := queuePushes(tx, libraryID, w.seq, deviceID); err != nil {
+				return err
+			}
 			return notifyHead(tx, libraryID, w.seq)
 		}
 		return nil

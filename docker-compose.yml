@@ -47,6 +47,13 @@ x-app-env: &app-env
   COOKIE_SECURE: ${COOKIE_SECURE:-true}
   DOWNLOAD_LINK_TTL: ${DOWNLOAD_LINK_TTL:-10m}
   TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+  # Push notifications (PROTOCOL.md §15); off while APNS_KEY is empty.
+  APNS_KEY: ${APNS_KEY:-}
+  APNS_KEY_ID: ${APNS_KEY_ID:-}
+  APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+  APNS_TOPIC: ${APNS_TOPIC:-}
+  PUSH_INTERVAL: ${PUSH_INTERVAL:-5s}
+  PUSH_POLL_INTERVAL: ${PUSH_POLL_INTERVAL:-1s}
   # Container-to-container: the server reaches Postgres by service name on
   # its internal port, whatever POSTGRES_HOST/PORT say for local runs.
   POSTGRES_HOST: postgres

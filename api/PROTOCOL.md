@@ -479,3 +479,23 @@ Every instance runs the event pruner, garbage collector and content checker. The
 With S3 storage, `S3_BUCKET` may name several buckets. New content is spread over them by rendezvous hashing on its hash, and each stored copy's key records its bucket (`store/<bucket>/…`), so adding a bucket only directs part of the new writes to it: nothing moves. A bucket listed in `S3_READONLY_BUCKETS` takes no new content but is still read from and cleaned up, which drains it as content is replaced. Keys from before buckets were pooled are rewritten at startup to name the first bucket in `S3_BUCKET`, so when going from one bucket to several, list the existing one first.
 
 Local storage is one directory: several instances can share it only on one host (or a shared filesystem). Use S3 to spread instances over machines.
+
+## 15. Push notifications
+
+An iPhone app is suspended most of the time, so it can't hold a watch stream (§4.4). Instead the server pushes through APNs when a library changes, and the device syncs as usual (§4). A push carries no content and no events, only "this library moved on".
+
+### 15.1 Tokens
+
+A device registers its APNs token with `PUT /devices/{device_id}/push-tokens/{kind}`, with the token in hex and the APNs environment it was issued for (`sandbox` for development builds, `production` otherwise). There are two kinds:
+- **`fileprovider`**: a PushKit File Provider token. The push goes to topic `<APNS_TOPIC>.pushkit.fileprovider` with `apns-push-type: fileprovider` and the payload `{"container-identifier": "NSFileProviderWorkingSetContainerItemIdentifier", "domain": "<library id>"}`. The system then asks the File Provider extension for the working set's changes, without opening the app. The client's File Provider domain identifier must be the library ID, in lowercase.
+- **`app`**: a remote-notification token. The push is silent (`apns-push-type: background`, priority 5) to topic `<APNS_TOPIC>`, with `{"aps": {"content-available": 1}, "library_id": "…", "head_seq": N}`. The system may delay or drop these.
+
+A device has at most one token of each kind; registering again replaces it. A token belongs to one install of the app, so registering a token another device holds moves it to the new device (the user signed in again). `DELETE` stops pushes of that kind. Revoking a device deletes its tokens. APNs answering that a token is gone (`410`, or `400 BadDeviceToken` / `DeviceTokenNotForTopic`) deletes it too, so a device should register its token at every launch.
+
+### 15.2 When pushes are sent
+
+- A write that advances a library's `head_seq` queues a push for every device with a token whose user can read the library, except the device that made the write (its `X-Device-ID`).
+- At most one push goes to a device per library every `PUSH_INTERVAL` (default 5 s). Writes in between are covered by the next push, which goes at the end of the interval: a burst of writes is two pushes, the first at once.
+- Pushes are queued in Postgres inside the write's transaction, and every server instance sends them. A sender claims a push with a lease (`FOR UPDATE SKIP LOCKED`), so each is sent by one instance. An instance that dies mid-send leaves its claim to lapse after 30 s, and another sends the push then, possibly again.
+- A push APNs refuses for now (`429`, `5xx`, a network error) is retried with backoff, up to 5 times. A push is only a hint, so a device must still sync at launch and now and then.
+- Without APNs configured (`APNS_KEY`), tokens are stored and no push is sent.

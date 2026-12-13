@@ -57,6 +57,13 @@ type Config struct {
 	downloadLinkTTL time.Duration
 	trustedProxies  []string // IPs, CIDR ranges or hostnames
 
+	apnsKey          string // PEM; from APNS_KEY, or read from APNS_KEY_FILE
+	apnsKeyID        string
+	apnsTeamID       string
+	apnsTopic        string
+	pushInterval     time.Duration
+	pushPollInterval time.Duration
+
 	postgresHost     string
 	postgresPort     string
 	postgresUser     string
@@ -120,6 +127,16 @@ func (c Config) ContentVerifyRate() int64             { return c.contentVerifyRa
 func (c Config) CookieSecure() bool             { return c.cookieSecure }
 func (c Config) DownloadLinkTTL() time.Duration { return c.downloadLinkTTL }
 func (c Config) TrustedProxies() []string       { return c.trustedProxies }
+
+// PushEnabled reports whether APNs is configured (APNS_KEY or
+// APNS_KEY_FILE). Without it, tokens are stored and no push is sent.
+func (c Config) PushEnabled() bool               { return c.apnsKey != "" }
+func (c Config) APNSKey() []byte                 { return []byte(c.apnsKey) }
+func (c Config) APNSKeyID() string               { return c.apnsKeyID }
+func (c Config) APNSTeamID() string              { return c.apnsTeamID }
+func (c Config) APNSTopic() string               { return c.apnsTopic }
+func (c Config) PushInterval() time.Duration     { return c.pushInterval }
+func (c Config) PushPollInterval() time.Duration { return c.pushPollInterval }
 
 func (c Config) PostgresHost() string     { return c.postgresHost }
 func (c Config) PostgresPort() string     { return c.postgresPort }
@@ -261,6 +278,27 @@ func Load() error {
 		}
 	}
 
+	// The key's PEM may come with its line breaks written as \n, so it
+	// fits on one line of an env file.
+	if v := os.Getenv("APNS_KEY"); v != "" {
+		cfg.apnsKey = strings.ReplaceAll(v, `\n`, "\n")
+	} else if path := os.Getenv("APNS_KEY_FILE"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("APNS_KEY_FILE: %w", err)
+		}
+		cfg.apnsKey = string(b)
+	}
+	str("APNS_KEY_ID", &cfg.apnsKeyID)
+	str("APNS_TEAM_ID", &cfg.apnsTeamID)
+	str("APNS_TOPIC", &cfg.apnsTopic)
+	if err := dur("PUSH_INTERVAL", &cfg.pushInterval); err != nil {
+		return err
+	}
+	if err := dur("PUSH_POLL_INTERVAL", &cfg.pushPollInterval); err != nil {
+		return err
+	}
+
 	str("POSTGRES_HOST", &cfg.postgresHost)
 	str("POSTGRES_PORT", &cfg.postgresPort)
 	str("POSTGRES_USER", &cfg.postgresUser)
@@ -341,6 +379,15 @@ func (c Config) ValidateForServer() error {
 	}
 	if c.downloadLinkTTL <= 0 || c.downloadLinkTTL > 24*time.Hour {
 		return errors.New("DOWNLOAD_LINK_TTL must be positive and at most 24h")
+	}
+	if c.apnsKey != "" && (c.apnsKeyID == "" || c.apnsTeamID == "" || c.apnsTopic == "") {
+		return errors.New("APNS_KEY_ID, APNS_TEAM_ID and APNS_TOPIC must be set with APNS_KEY or APNS_KEY_FILE")
+	}
+	if c.apnsKey == "" && (c.apnsKeyID != "" || c.apnsTeamID != "" || c.apnsTopic != "") {
+		return errors.New("APNS_KEY or APNS_KEY_FILE must be set with APNS_KEY_ID, APNS_TEAM_ID and APNS_TOPIC")
+	}
+	if c.pushInterval <= 0 || c.pushPollInterval <= 0 {
+		return errors.New("PUSH_INTERVAL and PUSH_POLL_INTERVAL must be positive")
 	}
 	return nil
 }

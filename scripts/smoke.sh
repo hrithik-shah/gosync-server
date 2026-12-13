@@ -3,7 +3,7 @@
 # login, device registration, the default library, content upload and
 # download (including a 20 MiB file), a sync round trip (folder, file, new
 # version, sync plan, events, tree), and the browser features: cookie
-# sessions and download links.
+# sessions and download links, chunked versions, and push tokens.
 #
 #   scripts/smoke.sh [base-url]     (default: http://localhost:${APP_PORT:-8080})
 #
@@ -236,5 +236,14 @@ hist=$(call GET "$lib/files/$chunked_id/versions" 200 "" "$access")
 [[ $(jq -r '[.versions[].id] | join(",")' <<<"$hist") == "$c2v" ]] || fail "history should hold only the new version: $hist"
 err=$(call GET "$lib/files/$chunked_id/versions/$c1v/content" 410 "" "$access")
 [[ $(jq -r .details.squashed_into <<<"$err") == "$c2v" ]] || fail "squashed version should point at its replacement: $err"
+
+# ── Phase 5b: push tokens ──
+# Stored whether or not the server has APNs configured (PROTOCOL.md §15).
+push_token=$(printf '%064x' "$RANDOM")
+DEVICE= call PUT "/devices/$device_id/push-tokens/fileprovider" 204 \
+  "{\"token\":\"$push_token\",\"environment\":\"sandbox\"}" "$access" > /dev/null
+DEVICE= call PUT "/devices/$device_id/push-tokens/app" 400 \
+  "{\"token\":\"not-hex\",\"environment\":\"sandbox\"}" "$access" > /dev/null
+DEVICE= call DELETE "/devices/$device_id/push-tokens/fileprovider" 204 "" "$access" > /dev/null
 
 echo "smoke test passed against $BASE"
