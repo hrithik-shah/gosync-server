@@ -22,14 +22,18 @@ const DefaultWatchPing = 25 * time.Second
 
 type SyncController struct {
 	sync *service.SyncService
-	ping time.Duration
+	// access re-checks a watcher's membership at every ping, so a stream
+	// ends soon after its user is removed or the library is deleted
+	// (PROTOCOL.md §16).
+	access middleware.LibraryAuthorizer
+	ping   time.Duration
 }
 
-func NewSyncController(sync *service.SyncService, ping time.Duration) *SyncController {
+func NewSyncController(sync *service.SyncService, access middleware.LibraryAuthorizer, ping time.Duration) *SyncController {
 	if ping <= 0 {
 		ping = DefaultWatchPing
 	}
-	return &SyncController{sync: sync, ping: ping}
+	return &SyncController{sync: sync, access: access, ping: ping}
 }
 
 // Plan handles POST /libraries/{library_id}/sync/plan.
@@ -88,6 +92,7 @@ func (c *SyncController) Watch(w http.ResponseWriter, r *http.Request) error {
 		return apperror.Internal("response writer can't stream", nil)
 	}
 	libraryID := middleware.MustLibraryID(r)
+	userID := middleware.MustUserID(r)
 	broker := c.sync.Broker()
 
 	// Subscribe before reading the head, so no advance falls between.
@@ -131,6 +136,11 @@ func (c *SyncController) Watch(w http.ResponseWriter, r *http.Request) error {
 				}
 			}
 		case <-ping.C:
+			// No access any more: end the stream. Reconnecting gets the
+			// 404 that tells the client.
+			if _, err := c.access.LibraryRole(r.Context(), userID, libraryID); err != nil {
+				return nil
+			}
 			if !send(": ping\n\n") {
 				return nil
 			}

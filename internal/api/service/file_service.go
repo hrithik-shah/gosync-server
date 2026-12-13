@@ -106,6 +106,7 @@ func (s *FileService) Create(ctx context.Context, libraryID, deviceID uuid.UUID,
 			ParentID:   in.ParentID,
 			Name:       in.Name,
 			MerkleHash: merkle.FileHash([]merkle.Head{{VersionID: in.Version.ID, ContentHash: contentHash}}).String(),
+			Size:       in.Version.Size,
 			CreatedAt:  w.now,
 			CreatedSeq: seq,
 			UpdatedSeq: seq,
@@ -437,7 +438,8 @@ func (s *FileService) CreateVersion(ctx context.Context, libraryID, deviceID, fi
 		if err != nil {
 			return err
 		}
-		if err := w.tx.Exec(`UPDATE files SET merkle_hash = ?, updated_seq = ? WHERE id = ?`, h.String(), seq, fileID).Error; err != nil {
+		// The new version is the newest head: it sets the file's size.
+		if err := w.tx.Exec(`UPDATE files SET merkle_hash = ?, size = ?, updated_seq = ? WHERE id = ?`, h.String(), in.Size, seq, fileID).Error; err != nil {
 			return err
 		}
 		if err := w.record(seq, models.EventVersionCreated, eventTarget{fileID: &fileID, versionID: &in.ID},

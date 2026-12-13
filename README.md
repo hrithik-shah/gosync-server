@@ -20,6 +20,9 @@ quickly, and stores each file's full version history, conflicts included.
   it's up to date, it should replay the events since its last sync, or it
   should walk the Merkle tree to find the differences. A watch stream
   (Server-Sent Events) tells it when there's something new.
+- **Sharing:** a user can have several libraries and share each one with
+  other accounts as a reader, a writer or another owner. Every folder
+  carries its size and file count, kept current with each change.
 - **Push:** iPhones can't hold a watch stream while suspended, so the
   server pushes through APNs when a library changes, and the File Provider
   extension syncs without the app opening. Pushes to a device are
@@ -33,7 +36,8 @@ quickly, and stores each file's full version history, conflicts included.
   request and response. The integration tests check every response
   against it.
 - **[api/PROTOCOL.md](api/PROTOCOL.md)** is how to use it: the sync loop,
-  the version rules, the Merkle hash format, chunking, errors and limits.
+  the version rules, the Merkle hash format, chunking, sharing, errors and
+  limits.
   Read it before writing a client.
 - **[api/testdata](api/testdata)** has test vectors for the Merkle hashes
   and the chunker. Every client must reproduce them exactly.

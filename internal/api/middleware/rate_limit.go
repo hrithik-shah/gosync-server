@@ -45,6 +45,26 @@ func RateLimitByIP(l Limiter) func(http.Handler) http.Handler {
 	}
 }
 
+// RateLimitByUser limits requests per signed-in user with l, for
+// authenticated endpoints that could be used to probe, such as adding a
+// library member by email. Mount it after RequireAuth.
+func RateLimitByUser(l Limiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ok, wait, err := l.Allow(r.Context(), MustUserID(r).String())
+			if err != nil {
+				WriteError(w, r, apperror.Internal("rate limit check failed", err))
+				return
+			}
+			if !ok {
+				WriteError(w, r, apperror.RateLimited(wait))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // MemoryLimits keeps buckets in this process's memory: right for one
 // server instance and for tests. Several instances need limits they all
 // share (service.RateLimits), or each would grant the full limit.

@@ -14,6 +14,7 @@ type File struct {
 	ParentID   uuid.UUID `gorm:"type:uuid"`
 	Name       string
 	MerkleHash string
+	Size       int64 // the newest head's size (PROTOCOL.md §17)
 	CreatedAt  time.Time
 	CreatedSeq int64 // seq of the file_created event
 	UpdatedSeq int64

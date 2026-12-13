@@ -165,7 +165,7 @@ func New(d Deps) http.Handler {
 		directory: controller.NewDirectoryController(d.Directories),
 		file:      controller.NewFileController(d.Files),
 		star:      controller.NewStarController(d.Stars),
-		sync:      controller.NewSyncController(d.Sync, d.WatchPing),
+		sync:      controller.NewSyncController(d.Sync, d.Libraries, d.WatchPing),
 		content: controller.NewContentController(d.Blobs, controller.DownloadLinks{
 			Secret: d.JWTSecret, TTL: d.DownloadLinkTTL, Libraries: d.Libraries,
 		}),
@@ -189,12 +189,15 @@ func New(d Deps) http.Handler {
 			sub.Route("/devices", func(s *AppRouter) { DeviceRoutes(s, deviceCtrl) })
 			sub.Get("/stars", libraryCtrls.star.List)
 			sub.Route("/libraries", func(s *AppRouter) {
-				LibraryRoutes(s, libraryCtrls,
-					middleware.RequireLibraryAccess(d.Libraries),
-					middleware.RequireLibraryRole(middleware.RoleWriter),
-					middleware.RequireDevice(d.Devices),
-					middleware.RaiseBodyLimit(d.Blobs.MaxFileSize()),
-					middleware.RaiseBodyLimit(VersionBodyLimit(d.Blobs.MaxFileSize())))
+				LibraryRoutes(s, libraryCtrls, libraryGuards{
+					access:    middleware.RequireLibraryAccess(d.Libraries),
+					writer:    middleware.RequireLibraryRole(middleware.RoleWriter),
+					owner:     middleware.RequireLibraryRole(middleware.RoleOwner),
+					device:    middleware.RequireDevice(d.Devices),
+					addMember: middleware.RateLimitByUser(d.Limits.Limiter("add-member", config.AddMemberBurst, config.AddMemberPerMinute)),
+					upload:    middleware.RaiseBodyLimit(d.Blobs.MaxFileSize()),
+					version:   middleware.RaiseBodyLimit(VersionBodyLimit(d.Blobs.MaxFileSize())),
+				})
 			})
 		})
 	})

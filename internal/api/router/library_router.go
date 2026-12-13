@@ -11,18 +11,44 @@ type libraryControllers struct {
 	content   *controller.ContentController
 }
 
+// libraryGuards are the checks the library routes need.
+type libraryGuards struct {
+	access Middleware // the caller is a member; 404 otherwise
+	writer Middleware // the caller can write
+	owner  Middleware // the caller is an owner
+	device Middleware // a registered, non-revoked X-Device-ID
+	// addMember rate-limits adding members by email, per user: each try
+	// tells whether an account exists.
+	addMember Middleware
+	// upload and version raise the body cap from the JSON limit for
+	// content and for chunk lists.
+	upload, version Middleware
+}
+
 // LibraryRoutes registers the library endpoints. Everything under
-// /{library_id} runs behind requireAccess, which rejects callers who
-// aren't members. Mutations also need writer access and a registered,
+// /{library_id} runs behind g.access, which rejects callers who aren't
+// members. Tree mutations also need writer access and a registered,
 // non-revoked X-Device-ID, which becomes the events' origin. Content
-// uploads produce no events, so they need writer access but no device;
-// uploadLimit raises their body cap from the JSON limit to the file limit,
-// and versionLimit raises it for chunk lists.
-func LibraryRoutes(r *AppRouter, c libraryControllers, requireAccess, requireWriter, requireDevice, uploadLimit, versionLimit Middleware) {
+// uploads produce no events, so they need writer access but no device.
+// Renaming and deleting the library and managing its members need an
+// owner (PROTOCOL.md §16).
+func LibraryRoutes(r *AppRouter, c libraryControllers, g libraryGuards) {
+	requireWriter, requireDevice, uploadLimit, versionLimit := g.writer, g.device, g.upload, g.version
 	r.Get("/", c.library.List)
+	r.Post("/", c.library.Create)
 	r.Route("/{library_id}", func(lib *AppRouter) {
-		lib.Use(requireAccess)
+		lib.Use(g.access)
 		lib.Get("/", c.library.Get)
+
+		owner := lib.With(g.owner)
+		owner.Patch("/", c.library.Update)
+		owner.Delete("/", c.library.Delete)
+		lib.Get("/members", c.library.Members)
+		owner.With(g.addMember).Post("/members", c.library.AddMember)
+		owner.Patch("/members/{user_id}", c.library.UpdateMember)
+		// Owners remove anyone; members remove themselves (the service
+		// checks which).
+		lib.Delete("/members/{user_id}", c.library.RemoveMember)
 
 		write := lib.With(requireWriter, requireDevice)
 

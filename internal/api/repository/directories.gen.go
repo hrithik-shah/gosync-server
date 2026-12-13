@@ -32,6 +32,8 @@ func newDirectory(db *gorm.DB, opts ...gen.DOOption) directory {
 	_directory.ParentID = field.NewField(tableName, "parent_id")
 	_directory.Name = field.NewString(tableName, "name")
 	_directory.MerkleHash = field.NewString(tableName, "merkle_hash")
+	_directory.Size = field.NewInt64(tableName, "size")
+	_directory.FileCount = field.NewInt64(tableName, "file_count")
 	_directory.CreatedAt = field.NewTime(tableName, "created_at")
 	_directory.CreatedSeq = field.NewInt64(tableName, "created_seq")
 	_directory.UpdatedSeq = field.NewInt64(tableName, "updated_seq")
@@ -52,6 +54,8 @@ type directory struct {
 	ParentID   field.Field
 	Name       field.String
 	MerkleHash field.String
+	Size       field.Int64
+	FileCount  field.Int64
 	CreatedAt  field.Time
 	CreatedSeq field.Int64
 	UpdatedSeq field.Int64
@@ -78,6 +82,8 @@ func (d *directory) updateTableName(table string) *directory {
 	d.ParentID = field.NewField(table, "parent_id")
 	d.Name = field.NewString(table, "name")
 	d.MerkleHash = field.NewString(table, "merkle_hash")
+	d.Size = field.NewInt64(table, "size")
+	d.FileCount = field.NewInt64(table, "file_count")
 	d.CreatedAt = field.NewTime(table, "created_at")
 	d.CreatedSeq = field.NewInt64(table, "created_seq")
 	d.UpdatedSeq = field.NewInt64(table, "updated_seq")
@@ -109,12 +115,14 @@ func (d *directory) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (d *directory) fillFieldMap() {
-	d.fieldMap = make(map[string]field.Expr, 10)
+	d.fieldMap = make(map[string]field.Expr, 12)
 	d.fieldMap["id"] = d.ID
 	d.fieldMap["library_id"] = d.LibraryID
 	d.fieldMap["parent_id"] = d.ParentID
 	d.fieldMap["name"] = d.Name
 	d.fieldMap["merkle_hash"] = d.MerkleHash
+	d.fieldMap["size"] = d.Size
+	d.fieldMap["file_count"] = d.FileCount
 	d.fieldMap["created_at"] = d.CreatedAt
 	d.fieldMap["created_seq"] = d.CreatedSeq
 	d.fieldMap["updated_seq"] = d.UpdatedSeq

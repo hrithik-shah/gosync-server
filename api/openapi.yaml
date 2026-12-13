@@ -291,7 +291,7 @@ paths:
     get:
       tags: [libraries]
       operationId: listLibraries
-      description: Phase 1 returns the caller's single default library. Creation arrives in Phase 6.2.
+      description: The libraries the caller is a member of, their own and those shared with them, oldest first (PROTOCOL.md §16).
       responses:
         '200':
           description: OK
@@ -304,6 +304,23 @@ paths:
                   libraries:
                     type: array
                     items: { $ref: '#/components/schemas/Library' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [libraries]
+      operationId: createLibrary
+      description: Creates an empty library owned by the caller (PROTOCOL.md §16).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LibraryNameRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Library' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   /libraries/{library_id}:
@@ -321,6 +338,123 @@ paths:
               schema: { $ref: '#/components/schemas/Library' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [libraries]
+      operationId: updateLibrary
+      description: Renames the library. Owners only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LibraryNameRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Library' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [libraries]
+      operationId: deleteLibrary
+      description: |
+        Deletes the library and everything in it, for every member. Owners only. Fails with
+        `last_library` if it is the only library the caller owns (PROTOCOL.md §16).
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /libraries/{library_id}/members:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    get:
+      tags: [libraries]
+      operationId: listMembers
+      description: Who can use the library, owners first. Any member may list them.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [libraries]
+      operationId: addMember
+      description: |
+        Shares the library with the account that has this email. Owners only. `404 not_found`
+        (with `details.field` = `email`) if no account has it; `409 already_member` if that
+        account is a member already. Limited per caller (`429`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AddMemberRequest' }
+      responses:
+        '201':
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /libraries/{library_id}/members/{user_id}:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/UserIdPath'
+    patch:
+      tags: [libraries]
+      operationId: updateMember
+      description: Changes a member's role. Owners only. `409 last_owner` if it would leave no owner.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMemberRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [libraries]
+      operationId: removeMember
+      description: |
+        Takes a member's access away. Owners can remove anyone; any member can remove
+        themselves, which is leaving. `409 last_owner` for the last owner.
+      responses:
+        '204': { description: Removed }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   # ───────────────────────────── directories ─────────────────────────────
   /libraries/{library_id}/directories:
@@ -1235,6 +1369,11 @@ components:
       in: path
       required: true
       schema: { $ref: '#/components/schemas/UUID' }
+    UserIdPath:
+      name: user_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/UUID' }
     DeviceIdHeader:
       name: X-Device-ID
       in: header
@@ -1305,6 +1444,9 @@ components:
         - `file_deleted`: new version, rename or move on a deleted file
         - `directory_deleted`: rename or move of a deleted directory
         - `content_missing`: the version's content isn't uploaded to this library (PROTOCOL.md §10); `details.missing` lists the hashes
+        - `last_owner`: the change would leave the library without an owner (PROTOCOL.md §16)
+        - `last_library`: deleting the only library the caller owns
+        - `already_member`: the account is already a member; `details.user_id` names it
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -1512,7 +1654,7 @@ components:
     # libraries
     Library:
       type: object
-      required: [id, name, root_directory_id, role, head_seq, min_retained_seq, root_hash, bytes_used, quota_bytes, created_at]
+      required: [id, name, root_directory_id, role, head_seq, min_retained_seq, root_hash, bytes_used, quota_bytes, size, file_count, owner, member_count, created_at]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         name: { type: string }
@@ -1533,7 +1675,62 @@ components:
           format: int64
           minimum: 0
           description: Most `bytes_used` may reach. `0` means unlimited.
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total size of the library's live files, as its root directory's `size` (PROTOCOL.md §17). Unlike `bytes_used`, content shared between files counts each time.
+        file_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of live files in the library.
+        owner:
+          allOf: [{ $ref: '#/components/schemas/UserSummary' }]
+          description: The library's earliest owner.
+        member_count:
+          type: integer
+          format: int64
+          minimum: 1
+          description: How many users can use the library, the caller included.
         created_at: { type: string, format: date-time }
+    LibraryNameRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Trimmed; 1–255 bytes of UTF-8 with no control characters. May contain `/`.
+    UserSummary:
+      type: object
+      required: [id, name, email]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        email: { type: string, format: email }
+    Member:
+      type: object
+      required: [user, role, created_at]
+      properties:
+        user: { $ref: '#/components/schemas/UserSummary' }
+        role: { type: string, enum: [owner, writer, reader] }
+        created_at:
+          type: string
+          format: date-time
+          description: When the user was given access.
+    AddMemberRequest:
+      type: object
+      required: [email, role]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        role: { type: string, enum: [owner, writer, reader] }
+    UpdateMemberRequest:
+      type: object
+      required: [role]
+      properties:
+        role: { type: string, enum: [owner, writer, reader] }
 
     # directories
     Directory:
@@ -1550,6 +1747,20 @@ components:
           type: string
           description: Empty string for the library root.
         merkle_hash: { $ref: '#/components/schemas/Hash' }
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Total size of the live files below this directory, at any depth, each counted at its
+            newest head's size (PROTOCOL.md §17). A deleted directory keeps its total from when it
+            was deleted. In an event's payload it is the total when the event happened, and events
+            stored before the server kept sizes have none.
+        file_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of live files below this directory, at any depth. Present with `size`.
         created_at: { type: string, format: date-time }
         updated_seq: { $ref: '#/components/schemas/Seq' }
         deleted_at: { type: string, format: date-time, nullable: true }

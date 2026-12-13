@@ -11,7 +11,7 @@ Library ── root Directory ──┬── Directory ── …
                             └── File ── version DAG (heads ⊆ versions)
 ```
 
-- **Library**: the unit of sync. It owns one root directory, one event sequence (`seq`) and one Merkle root. Phase 1 gives each user one default library.
+- **Library**: the unit of sync. It owns one root directory, one event sequence (`seq`) and one Merkle root. Registration gives each user one library; users can make more and share them (§16).
 - **Directory / File**: identity rows with a mutable placement (`parent_id`, `name`). Deleting one sets `deleted_at` (a tombstone).
 - **Version**: immutable file content (`size`, `content_hash`, `mtime`) plus `parent_version_ids`. Versions form a DAG per file. Placement is never versioned. `content_hash` is the SHA-256 of the file's bytes, which are uploaded before the version is created (§10).
 - **IDs**: UUIDs. Clients MUST generate the IDs of directories, files, versions and devices they create, which makes retries safe (§6).
@@ -168,7 +168,7 @@ then run events mode with after := S0
 
 ### 4.4 Watch
 
-`GET /sync/watch` is Server-Sent Events. It sends `event: head` with `{"head_seq": n}` on connect and whenever `head_seq` advances, coalesced. Ping comments are sent every 25 s. Clients reconnect with backoff (1 s → 60 s, with jitter). The stream is only a notification; the data always comes from `/sync/events`. With several server instances, a stream hears writes made on any of them (§14.2).
+`GET /sync/watch` is Server-Sent Events. It sends `event: head` with `{"head_seq": n}` on connect and whenever `head_seq` advances, coalesced. Ping comments are sent every 25 s. At each ping the server checks the caller can still read the library, and ends the stream if not (§16.3). Clients reconnect with backoff (1 s → 60 s, with jitter). The stream is only a notification; the data always comes from `/sync/events`. With several server instances, a stream hears writes made on any of them (§14.2).
 
 ## 5. Merkle hashes (`gosync-merkle-v1`)
 
@@ -249,12 +249,15 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 409 | `directory_deleted` | Rename or move of a deleted directory. Restore it first |
 | 409 | `content_missing` | The version's content isn't uploaded to this library (§10.1). `details.missing` lists the hashes. Upload them, then retry |
 | 409 | `file_conflict` | `GET /files/{id}/content` on a file with several heads. `details.heads` lists their version IDs; download each by version |
+| 409 | `last_owner` | The change would leave a library without an owner (§16.2) |
+| 409 | `last_library` | Deleting the only library the caller owns (§16.1) |
+| 409 | `already_member` | Sharing with an account that is already a member. `details.user_id` names it |
 | 410 | `cursor_expired` | Events after the cursor were pruned |
 | 411 | `length_required` | Upload without a `Content-Length` |
 | 412 | `precondition_failed` | `If-Match` mismatch; `details.current` = current resource |
 | 413 | `payload_too_large` | Body exceeds the limit: 1 MiB for JSON, `max_file_size` for uploads. `details.limit_bytes` |
 | 416 | `range_not_satisfiable` | No requested byte range overlaps the content. Has `Content-Range: bytes */<size>` |
-| 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP, and refresh separately (§8) |
+| 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP, and refresh separately (§8); adding library members per user (§16.2) |
 | 500 | `internal_error` | Server bug or outage; safe to retry idempotent requests (§6) |
 
 ## 8. Limits (defaults, exposed at `GET /meta/protocol`)
@@ -499,3 +502,48 @@ A device has at most one token of each kind; registering again replaces it. A to
 - Pushes are queued in Postgres inside the write's transaction, and every server instance sends them. A sender claims a push with a lease (`FOR UPDATE SKIP LOCKED`), so each is sent by one instance. An instance that dies mid-send leaves its claim to lapse after 30 s, and another sends the push then, possibly again.
 - A push APNs refuses for now (`429`, `5xx`, a network error) is retried with backoff, up to 5 times. A push is only a hint, so a device must still sync at launch and now and then.
 - Without APNs configured (`APNS_KEY`), tokens are stored and no push is sent.
+
+## 16. Libraries and sharing
+
+### 16.1 Libraries
+
+Registration makes the user's first library. `POST /libraries` makes another, empty one, owned by the caller. `GET /libraries` lists every library the caller can use, their own and those shared with them, oldest first. Each carries the caller's `role`, its `owner` (the earliest owner), `member_count`, and its size (§17).
+
+A library's name is trimmed, 1–255 bytes of UTF-8 with no control characters. It may contain `/`, since it is never part of a path, and need not be unique. Owners rename it with `PATCH /libraries/{id}`.
+
+Owners delete a library with `DELETE /libraries/{id}`, for every member at once: its tree, history and events go, and content no other library holds is collected later (§10.4). The caller must own another library (`409 last_library`), so every account keeps one.
+
+### 16.2 Members and roles
+
+| Role | Can |
+|---|---|
+| `reader` | Read and sync everything; star; list members; leave |
+| `writer` | What a reader can, plus change the tree and upload content |
+| `owner` | What a writer can, plus rename or delete the library and manage members |
+
+- `GET /libraries/{id}/members` lists members, owners first. Any member may.
+- `POST /libraries/{id}/members` with `{email, role}` shares the library with that account. The email is matched case-insensitively. No account with it is `404 not_found` (`details.field` = `email`), and a member already is `409 already_member`. Since each try says whether an account exists, this is limited per user (20 at once, then 10 a minute), and `429` past it.
+- `PATCH /libraries/{id}/members/{user_id}` with `{role}` changes a role.
+- `DELETE /libraries/{id}/members/{user_id}` takes access away. Owners remove anyone; any member removes themselves, which is leaving.
+- A library always has an owner: demoting or removing the last one is `409 last_owner`. Promote someone first. Membership changes take the library's row lock (§14), so two owners demoting each other at once can't both succeed.
+- Only owners may do the rest; others get `403 forbidden`.
+
+Membership changes are not events: they aren't part of the tree, so they don't advance `head_seq` or change the Merkle root. Clients learn of them from `GET /libraries`, which they SHOULD reload at launch, now and then, and after a `403` or `404` from a library they use.
+
+### 16.3 Losing access
+
+When a member is removed, or the library is deleted, every request of theirs to it gets `404 not_found`, as for a library that never existed. Their watch streams end at the next ping (§4.4) and reconnecting gets the `404`. The server deletes their stars in the library, their devices' sync state for it (§4) and any push not yet sent (§15). A client that gets `404` for a library it syncs SHOULD stop syncing it and remove its local copy, keeping local changes not yet uploaded somewhere the user can find them.
+
+A role lowered to `reader` takes effect at the next request: writes get `403 forbidden`. A client SHOULD then reload `GET /libraries` and stop offering changes.
+
+Writes from one member reach the others like writes from another of their own devices: the same events (§4), the same watch streams, and pushes to every member's devices (§15.2). `device_id` in events and versions names the device of whichever member made the change.
+
+## 17. Folder sizes
+
+Every directory carries `size` and `file_count`: the total size and the number of the live files below it, at any depth. A file counts at the size of its newest head, the head with the highest `seq`, so a file in conflict counts once. A library's `size` and `file_count` are its root directory's.
+
+`size` totals the files as a user sees them, so content stored once but used by several files counts each time. That differs from `bytes_used` (§10.5), which counts the content the library stores, once each, including old versions.
+
+The server keeps them as it keeps Merkle hashes (§5.2): a write recomputes the directories it touched and their ancestors in the same transaction. A response is always current. A deleted directory keeps the totals it had when it was deleted, which is what restoring it would bring back.
+
+Sizes are not part of the Merkle hash, and changes to them are not events. A directory in an event's payload carries its totals when the event happened, and events stored before the server kept sizes carry none. A client that shows sizes takes them from listings and `GET` responses, or adds them up from its own synced copy of the tree, which gives the same totals as long as it counts a file in conflict by the same head.

@@ -29,6 +29,12 @@ const (
 
 	// DefaultLibraryName names the library created at registration.
 	DefaultLibraryName = "My Library"
+
+	// AddMemberBurst and AddMemberPerMinute limit adding library members
+	// by email, per user (PROTOCOL.md §16): each try tells whether an
+	// account has that email.
+	AddMemberBurst     = 20
+	AddMemberPerMinute = 10
 )
 
 // Protocol constants served at GET /meta/protocol (api/PROTOCOL.md §8).

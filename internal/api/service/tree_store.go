@@ -227,8 +227,8 @@ func (w *libraryTx) isSelfOrAncestor(dirID, target uuid.UUID) (bool, error) {
 // ── Merkle maintenance (PROTOCOL.md §5.2) ──
 
 // updateHashes recomputes every dirty directory and its ancestors up to
-// the root. A chain stops early once a directory's hash comes out
-// unchanged: its ancestors can't change either.
+// the root: their hashes and their sizes (§17). A chain stops early once
+// a directory comes out unchanged: its ancestors can't change either.
 func (w *libraryTx) updateHashes() error {
 	for id := range w.dirty {
 		if err := w.updateChain(id); err != nil {
@@ -248,14 +248,14 @@ func (w *libraryTx) updateChain(dirID uuid.UUID) error {
 		if d == nil || d.DeletedAt != nil {
 			return nil // a tombstone's hash feeds no live ancestor
 		}
-		h, err := w.computeDirHash(d.ID)
+		st, err := computeDirState(w.tx, d.ID)
 		if err != nil {
 			return err
 		}
-		if h.String() == d.MerkleHash {
+		if st.hash.String() == d.MerkleHash && st.size == d.Size && st.files == d.FileCount {
 			return nil
 		}
-		if err := w.tx.Exec(`UPDATE directories SET merkle_hash = ? WHERE id = ?`, h.String(), d.ID).Error; err != nil {
+		if err := st.save(w.tx, d.ID); err != nil {
 			return err
 		}
 		id = d.ParentID
@@ -263,8 +263,8 @@ func (w *libraryTx) updateChain(dirID uuid.UUID) error {
 	return nil
 }
 
-// recomputeSubtree recomputes the hashes of root and every live
-// directory below it, deepest first. Restore needs this: a restored
+// recomputeSubtree recomputes the hashes and sizes of root and every
+// live directory below it, deepest first. Restore needs this: a restored
 // subtree may have lost children (restored elsewhere) while it was
 // deleted.
 func (w *libraryTx) recomputeSubtree(root uuid.UUID) error {
@@ -283,41 +283,57 @@ func (w *libraryTx) recomputeSubtree(root uuid.UUID) error {
 		return err
 	}
 	for _, d := range dirs {
-		h, err := w.computeDirHash(d.ID)
+		st, err := computeDirState(w.tx, d.ID)
 		if err != nil {
 			return err
 		}
-		if err := w.tx.Exec(`UPDATE directories SET merkle_hash = ? WHERE id = ?`, h.String(), d.ID).Error; err != nil {
+		if err := st.save(w.tx, d.ID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (w *libraryTx) computeDirHash(dirID uuid.UUID) (merkle.Hash, error) {
-	return computeDirHash(w.tx, dirID)
+// dirState is what a directory stores about its live children: its
+// Merkle hash (§5) and the total size and number of files below it (§17).
+type dirState struct {
+	hash  merkle.Hash
+	size  int64
+	files int64
 }
 
-func computeDirHash(db *gorm.DB, dirID uuid.UUID) (merkle.Hash, error) {
+func (st dirState) save(db *gorm.DB, dirID uuid.UUID) error {
+	return db.Exec(`UPDATE directories SET merkle_hash = ?, size = ?, file_count = ? WHERE id = ?`,
+		st.hash.String(), st.size, st.files, dirID).Error
+}
+
+// computeDirState computes a directory's state from its live children's
+// stored ones.
+func computeDirState(db *gorm.DB, dirID uuid.UUID) (dirState, error) {
 	var rows []struct {
 		Kind       string
 		ID         uuid.UUID
 		Name       string
 		MerkleHash string
+		Size       int64
+		Files      int64
 	}
 	err := db.Raw(`
-		SELECT 'D' AS kind, id, name, merkle_hash FROM directories WHERE parent_id = @p AND deleted_at IS NULL
+		SELECT 'D' AS kind, id, name, merkle_hash, size, file_count AS files FROM directories WHERE parent_id = @p AND deleted_at IS NULL
 		UNION ALL
-		SELECT 'F', id, name, merkle_hash FROM files WHERE parent_id = @p AND deleted_at IS NULL`,
+		SELECT 'F', id, name, merkle_hash, size, 1 FROM files WHERE parent_id = @p AND deleted_at IS NULL`,
 		map[string]any{"p": dirID}).Scan(&rows).Error
 	if err != nil {
-		return merkle.Hash{}, err
+		return dirState{}, err
 	}
+	var st dirState
 	entries := make([]merkle.Entry, len(rows))
 	for i, r := range rows {
+		st.size += r.Size
+		st.files += r.Files
 		h, err := merkle.ParseHash(r.MerkleHash)
 		if err != nil {
-			return merkle.Hash{}, err
+			return dirState{}, err
 		}
 		kind := merkle.KindDirectory
 		if r.Kind == "F" {
@@ -325,7 +341,8 @@ func computeDirHash(db *gorm.DB, dirID uuid.UUID) (merkle.Hash, error) {
 		}
 		entries[i] = merkle.Entry{Kind: kind, ID: r.ID, Name: r.Name, Hash: h}
 	}
-	return merkle.DirHash(entries), nil
+	st.hash = merkle.DirHash(entries)
+	return st, nil
 }
 
 func computeFileHash(db *gorm.DB, fileID uuid.UUID) (merkle.Hash, error) {
@@ -490,6 +507,8 @@ func toDirectoryDTO(d *models.Directory) dto.Directory {
 		ParentID:   d.ParentID,
 		Name:       d.Name,
 		MerkleHash: d.MerkleHash,
+		Size:       d.Size,
+		FileCount:  d.FileCount,
 		CreatedAt:  d.CreatedAt.UTC(),
 		UpdatedSeq: d.UpdatedSeq,
 		DeletedAt:  utcPtr(d.DeletedAt),

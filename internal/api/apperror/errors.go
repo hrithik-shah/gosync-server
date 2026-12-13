@@ -47,6 +47,9 @@ const (
 	CodePrecondition        Code = "precondition_failed"
 	CodePayloadTooLarge     Code = "payload_too_large"
 	CodeRateLimited         Code = "rate_limited"
+	CodeLastOwner           Code = "last_owner"
+	CodeLastLibrary         Code = "last_library"
+	CodeAlreadyMember       Code = "already_member"
 	CodeInternal            Code = "internal_error"
 	CodeUnavailable         Code = "unavailable"
 )
@@ -189,6 +192,22 @@ func IDConflict(msg string) *AppError {
 
 func EmailTaken() *AppError {
 	return New(http.StatusConflict, CodeEmailTaken, "an account with this email already exists")
+}
+
+// LastOwner refuses a change that would leave a library without an
+// owner (PROTOCOL.md §16).
+func LastOwner() *AppError {
+	return New(http.StatusConflict, CodeLastOwner, "a library must keep at least one owner")
+}
+
+// LastLibrary refuses deleting the only library the caller owns.
+func LastLibrary() *AppError {
+	return New(http.StatusConflict, CodeLastLibrary, "you can't delete the only library you own")
+}
+
+func AlreadyMember(userID uuid.UUID) *AppError {
+	return New(http.StatusConflict, CodeAlreadyMember, "this user is already a member of the library").
+		WithDetail("user_id", userID)
 }
 
 func Cycle() *AppError {

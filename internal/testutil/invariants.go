@@ -17,14 +17,47 @@ import (
 //     was derived from), and there is at least one (PROTOCOL.md §2.1);
 //   - stored events are numbered without gaps up to event_seq (§3.1);
 //   - bytes_used is the total size of the library's distinct content,
-//     and every version's content is still held by its library (§10).
+//     and every version's content is still held by its library (§10);
+//   - every file's size is its newest head's, and every live directory's
+//     size and file_count total the live files below it (§17).
 func CheckInvariants(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
 	t.Helper()
 	checkMerkle(t, db, libraryID)
+	checkSizes(t, db, libraryID)
 	checkHeads(t, db, libraryID)
 	checkEventSeqs(t, db, libraryID)
 	checkContent(t, db, libraryID)
 	checkSquashes(t, db, libraryID)
+}
+
+// checkSizes recomputes PROTOCOL.md §17's sizes from scratch.
+func checkSizes(t testing.TB, db *gorm.DB, libraryID uuid.UUID) {
+	t.Helper()
+	var bad []string
+	must(t, db.Raw(`
+		SELECT 'file ' || f.id || ': size ' || f.size || ', newest head ' || newest.size
+		FROM files f JOIN LATERAL (
+			SELECT v.size FROM file_heads h JOIN file_versions v ON v.id = h.version_id
+			WHERE h.file_id = f.id ORDER BY v.seq DESC, v.id DESC LIMIT 1
+		) newest ON true
+		WHERE f.library_id = @lib AND f.size <> newest.size
+		UNION ALL
+		SELECT 'directory ' || d.id || ': ' || d.size || ' bytes in ' || d.file_count || ' files, recomputed ' ||
+		       coalesce(t.size, 0) || ' in ' || coalesce(t.n, 0)
+		FROM directories d LEFT JOIN (
+			WITH RECURSIVE up AS (
+				SELECT f.size, f.parent_id AS dir_id FROM files f WHERE f.library_id = @lib AND f.deleted_at IS NULL
+				UNION ALL
+				SELECT up.size, p.parent_id FROM up JOIN directories p ON p.id = up.dir_id WHERE p.parent_id IS NOT NULL
+			)
+			SELECT dir_id, sum(size) AS size, count(*) AS n FROM up GROUP BY dir_id
+		) t ON t.dir_id = d.id
+		WHERE d.library_id = @lib AND d.deleted_at IS NULL
+		  AND (d.size <> coalesce(t.size, 0) OR d.file_count <> coalesce(t.n, 0))`,
+		map[string]any{"lib": libraryID}).Scan(&bad).Error)
+	if len(bad) > 0 {
+		t.Errorf("size invariants broken: %v", bad)
+	}
 }
 
 // checkSquashes checks PROTOCOL.md §13.5 and §13.2: no head and no

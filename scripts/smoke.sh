@@ -3,7 +3,8 @@
 # login, device registration, the default library, content upload and
 # download (including a 20 MiB file), a sync round trip (folder, file, new
 # version, sync plan, events, tree), and the browser features: cookie
-# sessions and download links, chunked versions, and push tokens.
+# sessions and download links, chunked versions, push tokens, folder sizes
+# and shared libraries.
 #
 #   scripts/smoke.sh [base-url]     (default: http://localhost:${APP_PORT:-8080})
 #
@@ -245,5 +246,36 @@ DEVICE= call PUT "/devices/$device_id/push-tokens/fileprovider" 204 \
 DEVICE= call PUT "/devices/$device_id/push-tokens/app" 400 \
   "{\"token\":\"not-hex\",\"environment\":\"sandbox\"}" "$access" > /dev/null
 DEVICE= call DELETE "/devices/$device_id/push-tokens/fileprovider" 204 "" "$access" > /dev/null
+
+# ── Phase 6: folder sizes and shared libraries ──
+# A folder's size totals its files' newest heads and its subfolders
+# (PROTOCOL.md §17).
+dir=$(call GET "$lib/directories/$dir_id" 200 "" "$access")
+kids=$(call GET "$lib/directories/$dir_id/children" 200 "" "$access")
+want_size=$(jq '[.entries[] | if .type == "file" then (.file.heads | max_by(.seq) | .size) else .directory.size end] | add // 0' <<<"$kids")
+[[ $(jq .size <<<"$dir") == "$want_size" ]] || fail "folder size $(jq .size <<<"$dir"), its entries add up to $want_size"
+info=$(call GET "$lib" 200 "" "$access")
+(( $(jq .size <<<"$info") >= want_size && $(jq .file_count <<<"$info") > 0 )) || fail "library size missing: $info"
+
+# Share a new library with a second account as a reader (§16).
+email2="smoke2-$(date +%s)-$RANDOM@example.com"
+call POST /auth/register 201 "{\"email\":\"$email2\",\"password\":\"$password\",\"name\":\"Smoke Reader\"}" > /dev/null
+access2=$(jq -r .access_token <<<"$(call POST /auth/login 200 "{\"email\":\"$email2\",\"password\":\"$password\"}")")
+shared=$(DEVICE= call POST /libraries 201 '{"name":"Smoke shared"}' "$access")
+shared_id=$(jq -r .id <<<"$shared")
+shared_root=$(jq -r .root_directory_id <<<"$shared")
+DEVICE= call POST "/libraries/$shared_id/members" 201 "{\"email\":\"$email2\",\"role\":\"reader\"}" "$access" > /dev/null
+seen=$(DEVICE= call GET /libraries 200 "" "$access2")
+[[ $(jq -r --arg id "$shared_id" '.libraries[] | select(.id == $id) | .role' <<<"$seen") == reader ]] \
+  || fail "the reader doesn't see the shared library: $seen"
+DEVICE= call POST "/libraries/$shared_id/directories" 403 \
+  "{\"id\":\"$(new_id)\",\"parent_id\":\"$shared_root\",\"name\":\"nope\"}" "$access2" > /dev/null
+members=$(DEVICE= call GET "/libraries/$shared_id/members" 200 "" "$access2")
+[[ $(jq '.members | length' <<<"$members") == 2 ]] || fail "expected two members: $members"
+reader_id=$(jq -r '.members[] | select(.role == "reader") | .user.id' <<<"$members")
+DEVICE= call DELETE "/libraries/$shared_id/members/$reader_id" 204 "" "$access" > /dev/null
+DEVICE= call GET "/libraries/$shared_id" 404 "" "$access2" > /dev/null
+DEVICE= call DELETE "/libraries/$shared_id" 204 "" "$access" > /dev/null
+DEVICE= call DELETE "/libraries/$library_id" 409 "" "$access" > /dev/null # the last one left
 
 echo "smoke test passed against $BASE"

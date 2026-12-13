@@ -34,6 +34,11 @@ type Directory struct {
 	ParentID   *uuid.UUID `json:"parent_id"`
 	Name       string     `json:"name"`
 	MerkleHash string     `json:"merkle_hash"`
+	// Size and FileCount total the live files below the directory, at
+	// any depth (PROTOCOL.md §17). In an event's payload they are the
+	// totals when the event happened.
+	Size       int64      `json:"size"`
+	FileCount  int64      `json:"file_count"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedSeq int64      `json:"updated_seq"`
 	DeletedAt  *time.Time `json:"deleted_at"`
