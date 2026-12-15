@@ -36,9 +36,13 @@ type AuthConfig struct {
 	RefreshTTL time.Duration
 	// BcryptCost defaults to bcrypt.DefaultCost. Tests lower it.
 	BcryptCost int
+	// OpenRegistration lets anyone sign up; otherwise signing up needs an
+	// invitation (PROTOCOL.md §18.4).
+	OpenRegistration bool
 }
 
 type AuthService struct {
+	db  *gorm.DB
 	q   *repository.Query
 	cfg AuthConfig
 	now func() time.Time
@@ -51,32 +55,76 @@ func NewAuthService(db *gorm.DB, cfg AuthConfig) *AuthService {
 	if cfg.BcryptCost == 0 {
 		cfg.BcryptCost = bcrypt.DefaultCost
 	}
-	return &AuthService{q: repository.Use(db), cfg: cfg, now: func() time.Time { return time.Now().UTC() }}
+	return &AuthService{db: db, q: repository.Use(db), cfg: cfg, now: func() time.Time { return time.Now().UTC() }}
 }
+
+// OpenRegistration reports whether anyone may sign up.
+func (s *AuthService) OpenRegistration() bool { return s.cfg.OpenRegistration }
+
+// SetOpenRegistration changes it; tests use it before serving.
+func (s *AuthService) SetOpenRegistration(open bool) { s.cfg.OpenRegistration = open }
 
 // Register creates a user together with their default library: the
 // library, the owner membership and the empty root directory, in one
-// transaction.
+// transaction. With an invitation, the account gets the invitation's role
+// and quota and the invitation is used up; without one, signing up needs
+// OpenRegistration (PROTOCOL.md §18.4).
 func (s *AuthService) Register(ctx context.Context, in dto.RegisterInput) (dto.Registration, error) {
-	if len(in.Password) > maxPasswordBytes {
-		return dto.Registration{}, apperror.BadRequest("password must be at most 72 bytes").
+	if in.Invitation == "" && !s.cfg.OpenRegistration {
+		return dto.Registration{}, apperror.RegistrationClosed()
+	}
+	return s.createAccount(ctx, in, models.UserRoleUser, nil)
+}
+
+// hashPassword hashes a new password.
+func (s *AuthService) hashPassword(password string) (string, error) {
+	if len(password) > maxPasswordBytes {
+		return "", apperror.BadRequest("password must be at most 72 bytes").
 			WithDetail("field", "password").WithDetail("rule", "max_bytes")
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), s.cfg.BcryptCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cfg.BcryptCost)
 	if err != nil {
-		return dto.Registration{}, apperror.Internal("failed to hash password", err)
+		return "", apperror.Internal("failed to hash password", err)
+	}
+	return string(hash), nil
+}
+
+// createAccount creates a user with their default library. Registering
+// and admins creating accounts (PROTOCOL.md §18.2) both use it. With
+// in.Invitation, the invitation's role and quota replace role and quota.
+func (s *AuthService) createAccount(ctx context.Context, in dto.RegisterInput, role models.UserRole, quota *int64) (dto.Registration, error) {
+	hash, err := s.hashPassword(in.Password)
+	if err != nil {
+		return dto.Registration{}, err
 	}
 
 	user := &models.User{
 		ID:           uuid.New(),
 		Name:         strings.TrimSpace(in.Name),
 		Email:        normalizeEmail(in.Email),
-		PasswordHash: string(hash),
-		Role:         "USER",
+		PasswordHash: hash,
+		Role:         role,
+		QuotaBytes:   quota,
 	}
 	library := &models.Library{ID: uuid.New(), Name: config.DefaultLibraryName, EventSeq: 0, MinRetainedSeq: 1}
 
-	err = s.q.Transaction(func(tx *repository.Query) error {
+	err = s.db.WithContext(ctx).Transaction(func(gtx *gorm.DB) error {
+		tx := repository.Use(gtx)
+		if in.Invitation != "" {
+			inv, err := takeInvitation(gtx, in.Invitation, s.now())
+			if err != nil {
+				return err
+			}
+			if inv.Email != user.Email {
+				return apperror.BadRequest("the email must be the one the invitation is for").
+					WithDetail("field", "email").WithDetail("rule", "invitation")
+			}
+			user.Role, user.QuotaBytes = inv.Role, inv.QuotaBytes
+			// Used up; if making the account fails, the rollback keeps it.
+			if err := gtx.Exec(`DELETE FROM invitations WHERE id = ?`, inv.ID).Error; err != nil {
+				return err
+			}
+		}
 		if err := tx.User.WithContext(ctx).Create(user); err != nil {
 			if database.IsUniqueViolation(err, "users_email_key") {
 				return apperror.EmailTaken()
@@ -124,6 +172,10 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (dto.Au
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
 		return dto.AuthTokens{}, invalid
 	}
+	// Only after the password, so this doesn't reveal which accounts exist.
+	if user.DisabledAt != nil {
+		return dto.AuthTokens{}, apperror.AccountDisabled()
+	}
 
 	return s.issueTokens(ctx, s.q, user.ID)
 }
@@ -148,6 +200,16 @@ func (s *AuthService) Refresh(ctx context.Context, rawToken string) (dto.AuthTok
 				return invalid
 			}
 			return err
+		}
+		// Disabling deletes the account's tokens, but one may have been
+		// issued as it happened.
+		u := tx.User
+		owner, err := u.WithContext(ctx).Where(u.ID.Eq(tok.UserID)).First()
+		if err != nil {
+			return err
+		}
+		if owner.DisabledAt != nil {
+			return apperror.AccountDisabled()
 		}
 		if tok.RevokedAt != nil {
 			reusedBy = tok.UserID

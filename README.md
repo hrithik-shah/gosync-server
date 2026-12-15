@@ -23,6 +23,11 @@ quickly, and stores each file's full version history, conflicts included.
 - **Sharing:** a user can have several libraries and share each one with
   other accounts as a reader, a writer or another owner. Every folder
   carries its size and file count, kept current with each change.
+- **Admins:** admin accounts manage accounts (inviting, creating,
+  disabling, deleting, setting passwords) and storage quotas, and can see
+  every library's name, owner, people and size, and delete it. They can't
+  read anyone's files. People join by invitation unless sign-up is opened
+  to anyone.
 - **Push:** iPhones can't hold a watch stream while suspended, so the
   server pushes through APNs when a library changes, and the File Provider
   extension syncs without the app opening. Pushes to a device are
@@ -65,6 +70,23 @@ Needs Docker with Compose v2.24 or later.
 The API is then at http://localhost:8080/api/v1, and `make smoke` checks it
 end to end. Content is stored in the `blob_data` volume.
 
+**The first account:** signing up needs an invitation from an admin, so
+invite yourself as the first admin from the server's host. It prints a
+link to open in the web UI (`-url` gives its address; the default is
+http://localhost:8000), where you choose a name and password:
+
+```bash
+docker compose exec app gosync-admin invite -admin you@example.com
+```
+
+Admins then invite others from the web UI. `OPEN_REGISTRATION=true` lets
+anyone who can reach the server sign up instead; invitation links last
+`INVITATION_TTL` (7 days). An existing account becomes an admin with
+`gosync-admin promote <email>`; `gosync-admin` also lists admins (`list`),
+demotes one (`demote`) and re-enables a disabled account (`enable`).
+`USER_QUOTA` sets every account's default storage quota, counting the
+libraries it owns; admins can give an account another (PROTOCOL.md §18).
+
 **S3 storage:** set `STORAGE_BACKEND=s3` and the `S3_*` settings, pointing
 at any S3-compatible store, or run the bundled single-node Garage:
 
@@ -96,7 +118,7 @@ make test-integration  # all tests, against the compose Postgres
 
 | Command | What it does |
 |---|---|
-| `make build` | Builds `bin/gosync` and `bin/gosync-migrate` |
+| `make build` | Builds `bin/gosync`, `bin/gosync-migrate` and `bin/gosync-admin` |
 | `make test` | Unit tests only; tests that need Postgres are skipped |
 | `make test-integration` | Every test, with the race detector, against the compose Postgres |
 | `make lint` | `gofmt` and `go vet` |

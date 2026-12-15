@@ -33,6 +33,9 @@ info:
     - Browsers can keep their refresh token in an HttpOnly session cookie
       instead of handling it (`refresh_in_cookie`), and download through
       short-lived links (PROTOCOL.md §11.1, §10.3).
+    - Every authenticated route except logout may also answer `403
+      account_disabled` once an admin has disabled the account, and `401`
+      (`invalid_token`) once it has been deleted (PROTOCOL.md §18).
 servers:
   - url: /api/v1
 
@@ -51,6 +54,12 @@ tags:
   - name: sync
   - name: stars
     description: Each user's own starred files and directories (PROTOCOL.md §12)
+  - name: account
+    description: The caller's own account (PROTOCOL.md §18.1)
+  - name: admin
+    description: |
+      Managing accounts and libraries; admins only (PROTOCOL.md §18.2). Admins see a
+      library's metadata, never its files, and admin rights grant no access to libraries.
 
 paths:
   # ───────────────────────────── auth ─────────────────────────────
@@ -60,6 +69,11 @@ paths:
       operationId: register
       security: []
       summary: Create a user (and their default library)
+      description: |
+        Signing up needs an invitation unless the server allows anyone to
+        (`open_registration` in `GET /meta/protocol`; PROTOCOL.md §18.4). With one, the
+        email must be the invitation's, the account gets its role and quota, and the
+        invitation is used up.
       requestBody:
         required: true
         content:
@@ -73,11 +87,50 @@ paths:
               schema: { $ref: '#/components/schemas/RegisterResponse' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403':
+          description: '`registration_closed`: signing up needs an invitation'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/InvalidInvitation' }
         '409':
           description: '`email_taken`'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/invitation:
+    post:
+      tags: [auth]
+      operationId: lookUpInvitation
+      security: []
+      summary: Who an invitation is for
+      description: |
+        For the page that accepts an invitation (PROTOCOL.md §18.4). The token goes in the
+        body, not the path, so it stays out of request logs. Shares the sign-in rate limit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invitation]
+              properties:
+                invitation: { type: string, maxLength: 128, description: The token from the invitation link. }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [email, expires_at]
+                properties:
+                  email: { type: string, format: email }
+                  expires_at: { type: string, format: date-time }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/InvalidInvitation' }
 
   /auth/login:
     post:
@@ -102,6 +155,7 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AccountDisabled' }
 
   /auth/refresh:
     post:
@@ -133,6 +187,7 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AccountDisabled' }
 
   /auth/logout:
     post:
@@ -153,6 +208,263 @@ paths:
           headers:
             Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ───────────────────────────── account ─────────────────────────────
+  /account:
+    get:
+      tags: [account]
+      operationId: getAccount
+      description: The caller's account, with their storage quota and how much of it is used (PROTOCOL.md §18.1).
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AccountDisabled' }
+
+  # ───────────────────────────── admin ─────────────────────────────
+  /admin/users:
+    get:
+      tags: [admin]
+      operationId: adminListUsers
+      description: Every account, by email.
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [users, total]
+                properties:
+                  users:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminUser' }
+                  total:
+                    type: integer
+                    format: int64
+                    description: How many accounts match `q`, on every page.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+    post:
+      tags: [admin]
+      operationId: adminCreateUser
+      description: Creates an account with its default library, as registering does. `409 email_taken` if the email is in use.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateUserRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUser' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/users/{user_id}:
+    parameters:
+      - $ref: '#/components/parameters/UserIdPath'
+    get:
+      tags: [admin]
+      operationId: adminGetUser
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUser' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [admin]
+      operationId: adminUpdateUser
+      description: |
+        Changes an account; fields left out stay as they are. Disabling an account or
+        setting its password ends its sessions. `409 last_admin` if the change would leave
+        no active admin, `409 own_account` for disabling the caller's own account, `409
+        email_taken` if the email is in use.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateUserRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUser' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [admin]
+      operationId: adminDeleteUser
+      description: |
+        Deletes an account. Its libraries with no other member are deleted with it; a
+        library it was the only owner of passes to the remaining member with the highest
+        role who joined first. `409 own_account` for the caller's own account, `409
+        last_admin` for the last active admin.
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserDeletion' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/libraries:
+    get:
+      tags: [admin]
+      operationId: adminListLibraries
+      description: Every library's metadata, by name. `q` matches the name or the owner's name or email.
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [libraries, total]
+                properties:
+                  libraries:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminLibrary' }
+                  total:
+                    type: integer
+                    format: int64
+                    description: How many libraries match `q`, on every page.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+
+  /admin/libraries/{library_id}:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    get:
+      tags: [admin]
+      operationId: adminGetLibrary
+      description: A library's metadata and its people; never its files.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminLibraryDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [admin]
+      operationId: adminDeleteLibrary
+      description: Deletes the library and everything in it, for every member, even if it is an owner's only library.
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/invitations:
+    get:
+      tags: [admin]
+      operationId: adminListInvitations
+      description: Invitations not yet accepted, newest first, expired ones included. `q` matches the email.
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitations, total]
+                properties:
+                  invitations:
+                    type: array
+                    items: { $ref: '#/components/schemas/Invitation' }
+                  total:
+                    type: integer
+                    format: int64
+                    description: How many invitations match `q`, on every page.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+    post:
+      tags: [admin]
+      operationId: adminCreateInvitation
+      description: |
+        Invites someone by email (PROTOCOL.md §18.4). The answer carries the token for the
+        link, which isn't stored and isn't shown again. Inviting an email again replaces its
+        invitation, and the old link stops working. `409 email_taken` if an account has
+        the email.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateInvitationRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitation, token]
+                properties:
+                  invitation: { $ref: '#/components/schemas/Invitation' }
+                  token:
+                    type: string
+                    description: For the link; the web UI's is `/#/invite/{token}`.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/invitations/{invitation_id}:
+    parameters:
+      - name: invitation_id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/UUID' }
+    delete:
+      tags: [admin]
+      operationId: adminDeleteInvitation
+      description: Withdraws an invitation; its link stops working.
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/AdminOnly' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   # ───────────────────────────── devices ─────────────────────────────
   /devices:
@@ -945,7 +1257,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`forbidden`, or `quota_exceeded` (`details`: `{quota_bytes, used_bytes}`)'
+          description: '`forbidden`, or `quota_exceeded` (`details`: `{scope, quota_bytes, used_bytes}`; `scope` is `library` for the library''s limit, or `owner` for the storage quota of the account the library counts against, PROTOCOL.md §18.3)'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -1386,6 +1698,22 @@ components:
       required: false
       description: '`"<updated_seq>"` last seen by the client. Mismatch → `412 precondition_failed`.'
       schema: { type: string, example: '"1042"' }
+    Query:
+      name: q
+      in: query
+      required: false
+      description: Matches, case-insensitively, anywhere in the fields the operation names.
+      schema: { type: string, maxLength: 254 }
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Offset:
+      name: offset
+      in: query
+      required: false
+      schema: { type: integer, minimum: 0, default: 0 }
     Cursor:
       name: cursor
       in: query
@@ -1430,6 +1758,21 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    AccountDisabled:
+      description: '`account_disabled`: an admin disabled this account (PROTOCOL.md §18)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    AdminOnly:
+      description: '`forbidden`: the caller isn''t an admin'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidInvitation:
+      description: '`invalid_invitation`: no invitation has this token, or it expired, was used or was withdrawn (PROTOCOL.md §18.4)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     NotFound:
       description: '`not_found` (also returned for resources in libraries the caller cannot access)'
       content:
@@ -1447,6 +1790,9 @@ components:
         - `last_owner`: the change would leave the library without an owner (PROTOCOL.md §16)
         - `last_library`: deleting the only library the caller owns
         - `already_member`: the account is already a member; `details.user_id` names it
+        - `email_taken`: another account has this email
+        - `last_admin`: the change would leave the server without an active admin (PROTOCOL.md §18.2)
+        - `own_account`: an admin can't disable or delete their own account
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -1563,6 +1909,10 @@ components:
           maxLength: 72
           description: At most 72 bytes of UTF-8 (a bcrypt limit); longer passwords are rejected, not truncated.
         name: { type: string, minLength: 1, maxLength: 255 }
+        invitation:
+          type: string
+          maxLength: 128
+          description: The token from an invitation link. Needed unless the server's sign-up is open.
     RegisterResponse:
       type: object
       required: [id, default_library_id]
@@ -1731,6 +2081,173 @@ components:
       required: [role]
       properties:
         role: { type: string, enum: [owner, writer, reader] }
+
+    # account and admin
+    Account:
+      type: object
+      required: [id, name, email, role, quota_bytes, used_bytes, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        email: { type: string, format: email }
+        role:
+          type: string
+          enum: [user, admin]
+          description: The account's role on the server, unrelated to its roles in libraries.
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Most `used_bytes` may reach. `0` means unlimited.
+        used_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total `bytes_used` of the libraries the account is the owner of record of (the `owner` they show), PROTOCOL.md §18.3.
+        created_at: { type: string, format: date-time }
+    AdminUser:
+      type: object
+      required: [id, name, email, role, quota_bytes, effective_quota_bytes, used_bytes, library_count, disabled, disabled_at, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { type: string, enum: [user, admin] }
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: The account's own quota; `null` uses the server's (`USER_QUOTA`). `0` means unlimited.
+        effective_quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The quota that applies. `0` means unlimited.
+        used_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        library_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Libraries the account is a member of.
+        disabled: { type: boolean }
+        disabled_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+    CreateUserRequest:
+      type: object
+      required: [email, password, name]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 8, maxLength: 72 }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        role: { type: string, enum: [user, admin], default: user }
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: Leave out or `null` to use the server's quota.
+    CreateInvitationRequest:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        role:
+          type: string
+          enum: [user, admin]
+          default: user
+          description: The role of the account made with the invitation.
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: That account's quota; leave out or `null` for the server's.
+    Invitation:
+      type: object
+      required: [id, email, role, quota_bytes, invited_by, created_at, expires_at]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        email: { type: string, format: email }
+        role: { type: string, enum: [user, admin] }
+        quota_bytes:
+          type: integer
+          format: int64
+          nullable: true
+          description: '`null`: the server''s quota.'
+        invited_by:
+          allOf: [{ $ref: '#/components/schemas/UserSummary' }]
+          nullable: true
+          description: '`null` if made with gosync-admin, or once that admin''s account is deleted.'
+        created_at: { type: string, format: date-time }
+        expires_at:
+          type: string
+          format: date-time
+          description: The link stops working then; the invitation stays listed until withdrawn or replaced.
+    UpdateUserRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        email: { type: string, format: email, maxLength: 254 }
+        password:
+          type: string
+          minLength: 8
+          maxLength: 72
+          description: Sets a new password and ends the account's sessions.
+        role: { type: string, enum: [user, admin] }
+        disabled:
+          type: boolean
+          description: A disabled account can't sign in, and its sessions end at once.
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: '`null` returns the account to the server''s quota.'
+    UserDeletion:
+      type: object
+      required: [deleted_libraries, transferred_libraries]
+      properties:
+        deleted_libraries:
+          type: integer
+          format: int64
+          description: Libraries deleted because the account was their only member.
+        transferred_libraries:
+          type: integer
+          format: int64
+          description: Libraries the account was the only owner of, which passed to another member.
+    AdminLibrary:
+      type: object
+      required: [id, name, owner, member_count, size, file_count, bytes_used, quota_bytes, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        owner:
+          allOf: [{ $ref: '#/components/schemas/UserSummary' }]
+          nullable: true
+          description: The owner of record, whose quota the library counts against.
+        member_count: { type: integer, format: int64, minimum: 0 }
+        size: { type: integer, format: int64, minimum: 0 }
+        file_count: { type: integer, format: int64, minimum: 0 }
+        bytes_used: { type: integer, format: int64, minimum: 0 }
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The library's own limit (`LIBRARY_QUOTA`). `0` means unlimited.
+        created_at: { type: string, format: date-time }
+    AdminLibraryDetail:
+      allOf:
+        - $ref: '#/components/schemas/AdminLibrary'
+        - type: object
+          required: [members]
+          properties:
+            members:
+              type: array
+              items: { $ref: '#/components/schemas/Member' }
 
     # directories
     Directory:
@@ -2252,3 +2769,6 @@ components:
           format: int64
           description: Oldest a version may be and still be squashed (PROTOCOL.md §13.5).
           example: 86400
+        open_registration:
+          type: boolean
+          description: Anyone may sign up; otherwise only with an invitation from an admin (PROTOCOL.md §18.4).

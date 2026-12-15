@@ -66,6 +66,7 @@ func run() error {
 		return fmt.Errorf("content storage: %w", err)
 	}
 	blobs := service.NewBlobService(db, store, cfg.MaxFileSize(), cfg.LibraryQuota())
+	blobs.SetUserQuota(cfg.UserQuota())
 	if pool, ok := store.(*storage.Pool); ok {
 		n, err := blobs.AdoptLegacyKeys(ctx, pool.LegacyPrefix())
 		if err != nil {
@@ -104,6 +105,11 @@ func run() error {
 	} else {
 		slog.Info("push notifications: off (APNS_KEY is not set)")
 	}
+	if cfg.OpenRegistration() {
+		slog.Info("sign-up: open to anyone (OPEN_REGISTRATION=true)")
+	} else {
+		slog.Info("sign-up: by invitation from an admin")
+	}
 
 	files := service.NewFileService(db, broker)
 	files.SetVersionRules(cfg.MinVersionInterval(), cfg.MaxSquashWindow())
@@ -114,18 +120,22 @@ func run() error {
 			JWTSecret:  cfg.JWTSecret(),
 			AccessTTL:  cfg.AccessTokenTimeout(),
 			RefreshTTL: cfg.RefreshTokenTimeout(),
+
+			OpenRegistration: cfg.OpenRegistration(),
 		}),
-		Devices:     service.NewDeviceService(db, libraries),
-		Libraries:   libraries,
-		Directories: service.NewDirectoryService(db, broker),
-		Files:       files,
-		Stars:       service.NewStarService(db),
-		Sync:        syncSvc,
-		Blobs:       blobs,
-		Pushes:      pushes,
-		Limits:      service.NewRateLimits(db),
-		JWTSecret:   cfg.JWTSecret(),
-		Logger:      logger,
+		Devices:       service.NewDeviceService(db, libraries),
+		Libraries:     libraries,
+		Directories:   service.NewDirectoryService(db, broker),
+		Files:         files,
+		Stars:         service.NewStarService(db),
+		Sync:          syncSvc,
+		Blobs:         blobs,
+		Pushes:        pushes,
+		UserQuota:     cfg.UserQuota(),
+		InvitationTTL: cfg.InvitationTTL(),
+		Limits:        service.NewRateLimits(db),
+		JWTSecret:     cfg.JWTSecret(),
+		Logger:        logger,
 
 		InsecureCookies: !cfg.CookieSecure(),
 		DownloadLinkTTL: cfg.DownloadLinkTTL(),

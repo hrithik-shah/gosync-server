@@ -162,7 +162,7 @@ func TestUploadLimits(t *testing.T) {
 		t.Errorf("library usage = %+v", i)
 	}
 	e = l.do("PUT", "/blobs/"+contentHash(b), b, octetStream).Expect(t, 403, "quota_exceeded")
-	if e.Details["quota_bytes"] != float64(30) || e.Details["used_bytes"] != float64(20) {
+	if e.Details["scope"] != "library" || e.Details["quota_bytes"] != float64(30) || e.Details["used_bytes"] != float64(20) {
 		t.Errorf("details = %v", e.Details)
 	}
 	// Content already held costs nothing more, however many versions use it.

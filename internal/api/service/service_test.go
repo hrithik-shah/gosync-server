@@ -37,6 +37,8 @@ func newServices(t *testing.T) services {
 			AccessTTL:  time.Minute,
 			RefreshTTL: time.Hour,
 			BcryptCost: bcrypt.MinCost,
+
+			OpenRegistration: true,
 		}),
 		devices:   service.NewDeviceService(db, libraries),
 		libraries: libraries,

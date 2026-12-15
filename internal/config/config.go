@@ -43,10 +43,14 @@ type Config struct {
 	s3SecretAccessKey string
 	s3Prefix          string
 
-	maxFileSize    int64
-	libraryQuota   int64 // 0 = unlimited
-	blobGCGrace    time.Duration
-	blobGCInterval time.Duration
+	maxFileSize  int64
+	libraryQuota int64 // 0 = unlimited
+	userQuota    int64 // default per-user quota (PROTOCOL.md §18.3); 0 = unlimited
+
+	openRegistration bool          // anyone may sign up; otherwise only by invitation (§18.4)
+	invitationTTL    time.Duration // how long an invitation link works
+	blobGCGrace      time.Duration
+	blobGCInterval   time.Duration
 
 	minVersionInterval    time.Duration // 0 = no limit
 	maxSquashWindow       time.Duration
@@ -112,8 +116,14 @@ func (c Config) S3AccessKeyID() string     { return c.s3AccessKeyID }
 func (c Config) S3SecretAccessKey() string { return c.s3SecretAccessKey }
 func (c Config) S3Prefix() string          { return c.s3Prefix }
 
-func (c Config) MaxFileSize() int64            { return c.maxFileSize }
-func (c Config) LibraryQuota() int64           { return c.libraryQuota }
+func (c Config) MaxFileSize() int64  { return c.maxFileSize }
+func (c Config) LibraryQuota() int64 { return c.libraryQuota }
+func (c Config) UserQuota() int64    { return c.userQuota }
+
+// OpenRegistration lets anyone who can reach the server sign up. Off, the
+// default, accounts come only from admins: invitations or creating them.
+func (c Config) OpenRegistration() bool        { return c.openRegistration }
+func (c Config) InvitationTTL() time.Duration  { return c.invitationTTL }
 func (c Config) BlobGCGrace() time.Duration    { return c.blobGCGrace }
 func (c Config) BlobGCInterval() time.Duration { return c.blobGCInterval }
 
@@ -240,6 +250,9 @@ func Load() error {
 	if err := size("LIBRARY_QUOTA", &cfg.libraryQuota); err != nil {
 		return err
 	}
+	if err := size("USER_QUOTA", &cfg.userQuota); err != nil {
+		return err
+	}
 	if err := dur("BLOB_GC_GRACE", &cfg.blobGCGrace); err != nil {
 		return err
 	}
@@ -256,6 +269,17 @@ func Load() error {
 		return err
 	}
 	if err := size("CONTENT_VERIFY_RATE", &cfg.contentVerifyRate); err != nil {
+		return err
+	}
+
+	if v := os.Getenv("OPEN_REGISTRATION"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("OPEN_REGISTRATION must be true or false, got %q", v)
+		}
+		cfg.openRegistration = b
+	}
+	if err := dur("INVITATION_TTL", &cfg.invitationTTL); err != nil {
 		return err
 	}
 
@@ -365,8 +389,8 @@ func (c Config) ValidateForServer() error {
 	default:
 		return fmt.Errorf("STORAGE_BACKEND must be local or s3, got %q", c.storageBackend)
 	}
-	if c.maxFileSize <= 0 || c.libraryQuota < 0 {
-		return errors.New("MAX_FILE_SIZE must be positive and LIBRARY_QUOTA must not be negative")
+	if c.maxFileSize <= 0 || c.libraryQuota < 0 || c.userQuota < 0 {
+		return errors.New("MAX_FILE_SIZE must be positive, and LIBRARY_QUOTA and USER_QUOTA must not be negative")
 	}
 	if c.blobGCGrace <= 0 || c.blobGCInterval <= 0 {
 		return errors.New("BLOB_GC_GRACE and BLOB_GC_INTERVAL must be positive")
@@ -376,6 +400,9 @@ func (c Config) ValidateForServer() error {
 	}
 	if c.contentVerifyInterval <= 0 || c.contentVerifyRate < 0 {
 		return errors.New("CONTENT_VERIFY_INTERVAL must be positive and CONTENT_VERIFY_RATE must not be negative")
+	}
+	if c.invitationTTL < time.Hour || c.invitationTTL > 90*24*time.Hour {
+		return errors.New("INVITATION_TTL must be between 1h and 2160h (90 days)")
 	}
 	if c.downloadLinkTTL <= 0 || c.downloadLinkTTL > 24*time.Hour {
 		return errors.New("DOWNLOAD_LINK_TTL must be positive and at most 24h")

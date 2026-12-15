@@ -3,10 +3,16 @@
 # login, device registration, the default library, content upload and
 # download (including a 20 MiB file), a sync round trip (folder, file, new
 # version, sync plan, events, tree), and the browser features: cookie
-# sessions and download links, chunked versions, push tokens, folder sizes
-# and shared libraries.
+# sessions and download links, chunked versions, push tokens, folder sizes,
+# shared libraries, accounts and, given an admin, administration and
+# invitations.
 #
 #   scripts/smoke.sh [base-url]     (default: http://localhost:${APP_PORT:-8080})
+#
+# SMOKE_ADMIN_EMAIL and SMOKE_ADMIN_PASSWORD name an admin account (make one
+# with gosync-admin invite -admin). With them, it also checks the admin API.
+# A server whose sign-up is by invitation (the default) needs them: the
+# test's accounts are invited.
 #
 # Needs curl and jq.
 set -euo pipefail
@@ -38,10 +44,34 @@ call() {
 curl -fsS "$BASE/health" > /dev/null || fail "/health"
 curl -fsS "$BASE/ready" > /dev/null || fail "/ready (database unreachable?)"
 
-email="smoke-$(date +%s)-$RANDOM@example.com"
 password="smoke-test-password"
+open=$(jq -r .open_registration <<<"$(call GET /meta/protocol 200)")
+admin=
+if [[ -n ${SMOKE_ADMIN_EMAIL:-} && -n ${SMOKE_ADMIN_PASSWORD:-} ]]; then
+  admin=$(jq -r .access_token <<<"$(call POST /auth/login 200 "$(jq -nc --arg e "$SMOKE_ADMIN_EMAIL" --arg p "$SMOKE_ADMIN_PASSWORD" '{email: $e, password: $p}')")")
+  [[ $(jq -r .role <<<"$(call GET /account 200 "" "$admin")") == admin ]] || fail "$SMOKE_ADMIN_EMAIL isn't an admin"
+fi
+if [[ $open != true ]]; then
+  [[ -n $admin ]] || fail "signing up needs an invitation on this server: set SMOKE_ADMIN_EMAIL and SMOKE_ADMIN_PASSWORD to an admin's (make one with gosync-admin invite -admin)"
+  # (PROTOCOL.md §18.4)
+  call POST /auth/register 403 "{\"email\":\"walk-in@example.com\",\"password\":\"$password\",\"name\":\"Walk-in\"}" > /dev/null
+fi
 
-reg=$(call POST /auth/register 201 "{\"email\":\"$email\",\"password\":\"$password\",\"name\":\"Smoke Test\"}")
+# new_account EMAIL NAME: signs up, invited by the admin unless sign-up is
+# open; prints the registration.
+new_account() {
+  local body
+  body=$(jq -nc --arg e "$1" --arg p "$password" --arg n "$2" '{email: $e, password: $p, name: $n}')
+  if [[ $open != true ]]; then
+    local inv
+    inv=$(call POST /admin/invitations 201 "$(jq -nc --arg e "$1" '{email: $e}')" "$admin")
+    body=$(jq -c --arg i "$(jq -r .token <<<"$inv")" '. + {invitation: $i}' <<<"$body")
+  fi
+  call POST /auth/register 201 "$body"
+}
+
+email="smoke-$(date +%s)-$RANDOM@example.com"
+reg=$(new_account "$email" "Smoke Test")
 library_id=$(jq -r .default_library_id <<<"$reg")
 
 tokens=$(call POST /auth/login 200 "{\"email\":\"$email\",\"password\":\"$password\"}")
@@ -259,7 +289,7 @@ info=$(call GET "$lib" 200 "" "$access")
 
 # Share a new library with a second account as a reader (§16).
 email2="smoke2-$(date +%s)-$RANDOM@example.com"
-call POST /auth/register 201 "{\"email\":\"$email2\",\"password\":\"$password\",\"name\":\"Smoke Reader\"}" > /dev/null
+DEVICE= new_account "$email2" "Smoke Reader" > /dev/null
 access2=$(jq -r .access_token <<<"$(call POST /auth/login 200 "{\"email\":\"$email2\",\"password\":\"$password\"}")")
 shared=$(DEVICE= call POST /libraries 201 '{"name":"Smoke shared"}' "$access")
 shared_id=$(jq -r .id <<<"$shared")
@@ -277,5 +307,48 @@ DEVICE= call DELETE "/libraries/$shared_id/members/$reader_id" 204 "" "$access" 
 DEVICE= call GET "/libraries/$shared_id" 404 "" "$access2" > /dev/null
 DEVICE= call DELETE "/libraries/$shared_id" 204 "" "$access" > /dev/null
 DEVICE= call DELETE "/libraries/$library_id" 409 "" "$access" > /dev/null # the last one left
+
+# ── Accounts and administration (§18) ──
+acct=$(DEVICE= call GET /account 200 "" "$access")
+[[ $(jq -r .role <<<"$acct") == user && $(jq -r .email <<<"$acct") == "$email" ]] || fail "account: $acct"
+libs=$(DEVICE= call GET /libraries 200 "" "$access")
+owned=$(jq '[.libraries[] | select(.role == "owner") | .bytes_used] | add' <<<"$libs")
+[[ $(jq .used_bytes <<<"$acct") == "$owned" ]] || fail "used_bytes isn't the libraries' bytes_used, $owned: $acct"
+DEVICE= call GET /admin/users 403 "" "$access" > /dev/null
+
+if [[ -n $admin ]]; then
+  found=$(DEVICE= call GET "/admin/users?q=$email" 200 "" "$admin")
+  [[ $(jq .total <<<"$found") == 1 && $(jq .users[0].used_bytes <<<"$found") == "$owned" ]] || fail "admin user list: $found"
+  user_id=$(jq -r .users[0].id <<<"$found")
+  # A quota below what the account uses refuses its next upload.
+  DEVICE= call PATCH "/admin/users/$user_id" 200 '{"quota_bytes":1}' "$admin" > /dev/null
+  printf 'over quota' > "$WORK/over"
+  [[ $(jq -r .details.scope <<<"$(upload "$WORK/over" 403)") == owner ]] || fail "upload over the account quota"
+  DEVICE= call PATCH "/admin/users/$user_id" 200 '{"quota_bytes":null}' "$admin" > /dev/null
+  # Library metadata, never files.
+  meta=$(DEVICE= call GET "/admin/libraries/$library_id" 200 "" "$admin")
+  [[ $(jq -r .owner.email <<<"$meta") == "$email" && $(jq '.members | length' <<<"$meta") == 1 ]] || fail "library metadata: $meta"
+  DEVICE= call GET "$lib" 404 "" "$admin" > /dev/null
+  # Disabling ends access at once; deleting removes the account.
+  user2_id=$(jq -r .users[0].id <<<"$(DEVICE= call GET "/admin/users?q=$email2" 200 "" "$admin")")
+  DEVICE= call PATCH "/admin/users/$user2_id" 200 '{"disabled":true}' "$admin" > /dev/null
+  DEVICE= call GET /account 403 "" "$access2" > /dev/null
+  call POST /auth/login 403 "{\"email\":\"$email2\",\"password\":\"$password\"}" > /dev/null
+  deleted=$(DEVICE= call DELETE "/admin/users/$user2_id" 200 "" "$admin")
+  [[ $(jq .deleted_libraries <<<"$deleted") == 1 ]] || fail "deleting the second account: $deleted"
+  DEVICE= call DELETE "/admin/users/$user_id" 200 "" "$admin" > /dev/null
+  DEVICE= call GET /account 401 "" "$access" > /dev/null
+  # Invitations (§18.4): inviting again replaces the link; withdrawing ends it.
+  email3="smoke3-$(date +%s)-$RANDOM@example.com"
+  first=$(DEVICE= call POST /admin/invitations 201 "{\"email\":\"$email3\",\"role\":\"admin\",\"quota_bytes\":1000}" "$admin")
+  [[ $(jq -r .invitation.role <<<"$first") == admin && $(jq .invitation.quota_bytes <<<"$first") == 1000 ]] || fail "invitation: $first"
+  second=$(DEVICE= call POST /admin/invitations 201 "{\"email\":\"$email3\"}" "$admin")
+  call POST /auth/invitation 404 "{\"invitation\":\"$(jq -r .token <<<"$first")\"}" > /dev/null
+  listed=$(DEVICE= call GET "/admin/invitations?q=$email3" 200 "" "$admin")
+  [[ $(jq .total <<<"$listed") == 1 && $(jq -r .invitations[0].role <<<"$listed") == user ]] || fail "invitations: $listed"
+  DEVICE= call DELETE "/admin/invitations/$(jq -r .invitation.id <<<"$second")" 204 "" "$admin" > /dev/null
+  call POST /auth/invitation 404 "{\"invitation\":\"$(jq -r .token <<<"$second")\"}" > /dev/null
+  echo "admin checks passed"
+fi
 
 echo "smoke test passed against $BASE"

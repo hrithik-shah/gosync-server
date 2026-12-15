@@ -15,10 +15,12 @@ type MetaController struct {
 	maxFileSize        int64
 	minVersionInterval time.Duration
 	maxSquashWindow    time.Duration
+	openRegistration   bool
 }
 
-func NewMetaController(maxFileSize int64, minVersionInterval, maxSquashWindow time.Duration) *MetaController {
-	return &MetaController{maxFileSize: maxFileSize, minVersionInterval: minVersionInterval, maxSquashWindow: maxSquashWindow}
+func NewMetaController(maxFileSize int64, minVersionInterval, maxSquashWindow time.Duration, openRegistration bool) *MetaController {
+	return &MetaController{maxFileSize: maxFileSize, minVersionInterval: minVersionInterval,
+		maxSquashWindow: maxSquashWindow, openRegistration: openRegistration}
 }
 
 // Protocol handles GET /meta/protocol: the constants clients must agree
@@ -40,5 +42,6 @@ func (c *MetaController) Protocol(w http.ResponseWriter, r *http.Request) error 
 		ChunkMaxSize:           chunker.MaxSize,
 		MinVersionIntervalMs:   c.minVersionInterval.Milliseconds(),
 		MaxSquashWindowSeconds: int64(c.maxSquashWindow / time.Second),
+		OpenRegistration:       c.openRegistration,
 	})
 }

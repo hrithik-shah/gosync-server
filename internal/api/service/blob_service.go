@@ -33,19 +33,45 @@ type BlobService struct {
 	db          *gorm.DB
 	store       storage.Storage
 	maxFileSize int64
-	quota       int64 // 0 = unlimited
+	quota       int64 // per library; 0 = unlimited
+	userQuota   int64 // accounts' default (PROTOCOL.md §18.3); 0 = unlimited
 }
 
 func NewBlobService(db *gorm.DB, store storage.Storage, maxFileSize, quota int64) *BlobService {
 	return &BlobService{db: db, store: store, maxFileSize: maxFileSize, quota: quota}
 }
 
+// SetUserQuota sets the quota of accounts that have none of their own.
+func (s *BlobService) SetUserQuota(q int64) { s.userQuota = q }
+
 func (s *BlobService) MaxFileSize() int64 { return s.maxFileSize }
 
 // WithLimits returns a service on the same database and storage with
 // other limits.
 func (s *BlobService) WithLimits(maxFileSize, quota int64) *BlobService {
-	return &BlobService{db: s.db, store: s.store, maxFileSize: maxFileSize, quota: quota}
+	return &BlobService{db: s.db, store: s.store, maxFileSize: maxFileSize, quota: quota, userQuota: s.userQuota}
+}
+
+// checkOwnerQuota is the authoritative check of the quota of the account
+// the library's storage counts against, run after the upload has added
+// size to the library's bytes_used. Uploads counting against one account
+// take turns here, so two can't both fit in the room left for one.
+func (s *BlobService) checkOwnerQuota(tx *gorm.DB, libraryID uuid.UUID, size int64) error {
+	oq, ok, err := libraryOwnerQuota(tx, libraryID, s.userQuota)
+	if err != nil || !ok {
+		return err
+	}
+	if err := lockOwnerQuota(tx, oq.Owner); err != nil {
+		return err
+	}
+	// Read again under the lock: an upload that held it may have committed.
+	if oq, ok, err = libraryOwnerQuota(tx, libraryID, s.userQuota); err != nil || !ok {
+		return err
+	}
+	if oq.Quota > 0 && oq.Used > oq.Quota {
+		return apperror.QuotaExceeded(apperror.QuotaOwner, oq.Quota, oq.Used-size)
+	}
+	return nil
 }
 
 // Ping checks the content storage, for readiness checks.
@@ -98,8 +124,13 @@ func (s *BlobService) Upload(ctx context.Context, libraryID uuid.UUID, hash stri
 			return dto.Blob{}, false, apperror.Internal("failed to read usage", err)
 		}
 		if used+size > s.quota {
-			return dto.Blob{}, false, apperror.QuotaExceeded(s.quota, used)
+			return dto.Blob{}, false, apperror.QuotaExceeded(apperror.QuotaLibrary, s.quota, used)
 		}
+	}
+	if oq, ok, err := libraryOwnerQuota(db, libraryID, s.userQuota); err != nil {
+		return dto.Blob{}, false, apperror.Internal("failed to read usage", err)
+	} else if ok && oq.Quota > 0 && oq.Used+size > oq.Quota {
+		return dto.Blob{}, false, apperror.QuotaExceeded(apperror.QuotaOwner, oq.Quota, oq.Used)
 	}
 
 	// Store under a fresh key while hashing, then keep it only if it
@@ -162,9 +193,9 @@ func (s *BlobService) Upload(ctx context.Context, libraryID uuid.UUID, hash stri
 		if res.RowsAffected == 0 {
 			var used int64
 			_ = tx.Raw(`SELECT bytes_used FROM libraries WHERE id = ?`, libraryID).Scan(&used).Error
-			return apperror.QuotaExceeded(s.quota, used)
+			return apperror.QuotaExceeded(apperror.QuotaLibrary, s.quota, used)
 		}
-		return nil
+		return s.checkOwnerQuota(tx, libraryID, size)
 	})
 	if err != nil || !keep {
 		// Rolled back, or another copy is already stored: ours is spare.

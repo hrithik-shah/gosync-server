@@ -21,8 +21,12 @@ var Defaults = Config{
 
 	maxFileSize:    10 << 30, // 10 GiB
 	libraryQuota:   0,        // unlimited
+	userQuota:      0,        // unlimited
 	blobGCGrace:    24 * time.Hour,
 	blobGCInterval: time.Hour,
+
+	openRegistration: false, // accounts come from admins (PROTOCOL.md §18.4)
+	invitationTTL:    7 * 24 * time.Hour,
 
 	minVersionInterval:    2 * time.Second,
 	maxSquashWindow:       24 * time.Hour,

@@ -32,6 +32,8 @@ func newUser(db *gorm.DB, opts ...gen.DOOption) user {
 	_user.Email = field.NewString(tableName, "email")
 	_user.PasswordHash = field.NewString(tableName, "password_hash")
 	_user.Role = field.NewString(tableName, "role")
+	_user.QuotaBytes = field.NewInt64(tableName, "quota_bytes")
+	_user.DisabledAt = field.NewTime(tableName, "disabled_at")
 	_user.CreatedAt = field.NewTime(tableName, "created_at")
 	_user.UpdatedAt = field.NewTime(tableName, "updated_at")
 
@@ -49,6 +51,8 @@ type user struct {
 	Email        field.String
 	PasswordHash field.String
 	Role         field.String
+	QuotaBytes   field.Int64
+	DisabledAt   field.Time
 	CreatedAt    field.Time
 	UpdatedAt    field.Time
 
@@ -72,6 +76,8 @@ func (u *user) updateTableName(table string) *user {
 	u.Email = field.NewString(table, "email")
 	u.PasswordHash = field.NewString(table, "password_hash")
 	u.Role = field.NewString(table, "role")
+	u.QuotaBytes = field.NewInt64(table, "quota_bytes")
+	u.DisabledAt = field.NewTime(table, "disabled_at")
 	u.CreatedAt = field.NewTime(table, "created_at")
 	u.UpdatedAt = field.NewTime(table, "updated_at")
 
@@ -98,12 +104,14 @@ func (u *user) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (u *user) fillFieldMap() {
-	u.fieldMap = make(map[string]field.Expr, 7)
+	u.fieldMap = make(map[string]field.Expr, 9)
 	u.fieldMap["id"] = u.ID
 	u.fieldMap["name"] = u.Name
 	u.fieldMap["email"] = u.Email
 	u.fieldMap["password_hash"] = u.PasswordHash
 	u.fieldMap["role"] = u.Role
+	u.fieldMap["quota_bytes"] = u.QuotaBytes
+	u.fieldMap["disabled_at"] = u.DisabledAt
 	u.fieldMap["created_at"] = u.CreatedAt
 	u.fieldMap["updated_at"] = u.UpdatedAt
 }

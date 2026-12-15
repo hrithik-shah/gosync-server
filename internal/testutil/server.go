@@ -43,6 +43,20 @@ func WithLimits(maxFileSize, quota int64) func(*router.Deps) {
 	}
 }
 
+// WithInviteOnly makes signing up need an invitation, as it does by
+// default outside tests (OPEN_REGISTRATION=false).
+func WithInviteOnly() func(*router.Deps) {
+	return func(d *router.Deps) { d.Auth.SetOpenRegistration(false) }
+}
+
+// WithUserQuota sets accounts' default storage quota (USER_QUOTA).
+func WithUserQuota(quota int64) func(*router.Deps) {
+	return func(d *router.Deps) {
+		d.Blobs.SetUserQuota(quota)
+		d.UserQuota = quota
+	}
+}
+
 // NewServer starts the real router, wired as cmd/server wires it, on a
 // new database. opts can adjust the dependencies first.
 func NewServer(t testing.TB, opts ...func(*router.Deps)) *Server {
@@ -102,6 +116,8 @@ func newInstance(t testing.TB, db *gorm.DB, databaseURL, dir string, readTimeout
 			AccessTTL:  15 * time.Minute,
 			RefreshTTL: 24 * time.Hour,
 			BcryptCost: bcrypt.MinCost,
+			// Most tests sign people up; WithInviteOnly closes it.
+			OpenRegistration: true,
 		}),
 		Devices:                   service.NewDeviceService(db, libraries),
 		Libraries:                 libraries,

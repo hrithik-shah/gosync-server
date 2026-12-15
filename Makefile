@@ -11,9 +11,10 @@ TEST_DATABASE_URL ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:
 help: ## List targets
 	@grep -hE '^[a-z-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
 
-build: ## Build the server and migrate binaries into bin/
+build: ## Build the server, migrate and admin binaries into bin/
 	go build -o bin/gosync ./cmd/server
 	go build -o bin/gosync-migrate ./cmd/migrate
+	go build -o bin/gosync-admin ./cmd/admin
 
 run: db-up migrate ## Run the server locally against the compose database
 	go run ./cmd/server

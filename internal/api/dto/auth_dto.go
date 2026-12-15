@@ -12,6 +12,9 @@ type RegisterInput struct {
 	Email    string
 	Name     string
 	Password string
+	// Invitation is an invitation's token (PROTOCOL.md §18.4). Without
+	// one, signing up needs OPEN_REGISTRATION.
+	Invitation string
 }
 
 type Registration struct {

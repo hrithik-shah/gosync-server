@@ -20,6 +20,7 @@ const (
 	libraryIDCtxKey
 	libraryRoleCtxKey
 	clientIPCtxKey
+	userRoleCtxKey
 )
 
 // TokenVerifier checks an access token and returns the user it belongs

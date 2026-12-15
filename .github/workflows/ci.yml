@@ -94,6 +94,20 @@ jobs:
       - name: start the stack
         run: docker compose up -d --build --wait
 
+      # Sign-up is by invitation (the default), so the first admin is
+      # invited from inside the container, as the README says.
+      - name: the first admin
+        run: |
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          link=$(docker compose exec -T app gosync-admin invite -admin ci-admin@example.com)
+          token=$(sed -n 's|.*#/invite/||p' <<<"$link")
+          test -n "$token"
+          curl -fsS -X POST http://localhost:8080/api/v1/auth/register -H 'Content-Type: application/json' \
+            --data "{\"email\":\"ci-admin@example.com\",\"password\":\"$password\",\"name\":\"CI Admin\",\"invitation\":\"$token\"}" > /dev/null
+          echo "SMOKE_ADMIN_EMAIL=ci-admin@example.com" >> "$GITHUB_ENV"
+          echo "SMOKE_ADMIN_PASSWORD=$password" >> "$GITHUB_ENV"
+
       - name: smoke test
         run: scripts/smoke.sh
 

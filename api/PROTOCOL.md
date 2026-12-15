@@ -235,13 +235,16 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 400 | `missing_device_id` | Mutation without `X-Device-ID` |
 | 400 | `content_mismatch` | Uploaded bytes don't hash to the URL's hash, or their length differs from `Content-Length`. Nothing was stored. `details: {actual_hash, actual_size}` |
 | 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry; for a download link, get a new link), `invalid_token` or `missing_token` (log in again), or `invalid_credentials` (login: wrong email or password, never says which). Has a `WWW-Authenticate: Bearer` header |
-| 403 | `forbidden` | The caller's library role is too low (e.g. a reader attempting a write) |
+| 403 | `forbidden` | The caller's library role is too low (e.g. a reader attempting a write), or an `/admin` route without being an admin (§18.2) |
+| 403 | `account_disabled` | An admin disabled the account (§18.2). Any authenticated request but logout, and login and refresh. Sign out and tell the user |
+| 403 | `registration_closed` | Signing up without an invitation on a server where only admins add people (§18.4) |
 | 403 | `device_revoked` / `device_not_owned` | Bad `X-Device-ID` |
-| 403 | `quota_exceeded` | The upload would take the library past its quota (§10.5). `details: {quota_bytes, used_bytes}` |
+| 403 | `quota_exceeded` | The upload would take the library, or the account it counts against, past its quota (§10.5, §18.3). `details: {scope, quota_bytes, used_bytes}`, `scope` being `library` or `owner` |
 | 404 | `not_found` | Also returned for items in libraries the caller can't access, and for unknown routes |
+| 404 | `invalid_invitation` | No invitation has this token, or it expired, was used or was withdrawn (§18.4) |
 | 405 | `method_not_allowed` | Known route, wrong method. Has an `Allow` header |
 | 409 | `name_conflict` | `details: {existing_type, existing_id}` |
-| 409 | `email_taken` | Registration with an email already in use |
+| 409 | `email_taken` | Registration, or an admin creating or changing an account, with an email already in use |
 | 409 | `id_conflict` | Client ID reused with a different body |
 | 409 | `cycle` | Moving a directory into its own subtree |
 | 409 | `parent_deleted` | Target parent is a tombstone |
@@ -252,6 +255,8 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 409 | `last_owner` | The change would leave a library without an owner (§16.2) |
 | 409 | `last_library` | Deleting the only library the caller owns (§16.1) |
 | 409 | `already_member` | Sharing with an account that is already a member. `details.user_id` names it |
+| 409 | `last_admin` | The change would leave the server without an active admin (§18.2) |
+| 409 | `own_account` | An admin disabling or deleting their own account (§18.2) |
 | 410 | `cursor_expired` | Events after the cursor were pruned |
 | 411 | `length_required` | Upload without a `Content-Length` |
 | 412 | `precondition_failed` | `If-Match` mismatch; `details.current` = current resource |
@@ -278,11 +283,14 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | Oldest version that can be squashed (`max_squash_window_seconds`) | 24 hours (`MAX_SQUASH_WINDOW`, §13.5) |
 | Hashes per `POST /blobs/missing` (`max_missing_batch`) | 1000 |
 | Library quota | Unlimited (`LIBRARY_QUOTA`); each library reports its own as `quota_bytes` |
+| Account quota | Unlimited (`USER_QUOTA`), unless an admin sets another for the account (§18.3) |
 | Uploaded content no version uses | Collected after 24 hours (`BLOB_GC_GRACE`) |
 | Upload or download making no progress | Cut off after 60 seconds |
-| Login and register attempts per client IP | burst of 10, then 10 per minute (§11.3), shared by all server instances (§14.3) |
+| Login, register and invitation lookups per client IP | burst of 10, then 10 per minute (§11.3), shared by all server instances (§14.3) |
 | Refreshes per client IP | burst of 60, then 60 per minute: separate from login's, since browsers refresh on every page load |
 | Download links | Valid for 10 minutes (`DOWNLOAD_LINK_TTL`) |
+| Signing up (`open_registration`) | Only with an invitation (`OPEN_REGISTRATION=false`, §18.4) |
+| Invitation links | Valid for 7 days (`INVITATION_TTL`) |
 
 ## 9. Compatibility
 
@@ -340,7 +348,7 @@ The server stores each distinct content once, however many libraries upload it. 
 
 ### 10.5 Quotas
 
-A library's `bytes_used` is the total size of the distinct content it holds: each hash counts once per library, however many versions use it. Uploads not yet collected count too. An upload that would take `bytes_used` past `quota_bytes` (when that is non-zero) answers `403 quota_exceeded` and stores nothing.
+A library's `bytes_used` is the total size of the distinct content it holds: each hash counts once per library, however many versions use it. Uploads not yet collected count too. An upload that would take `bytes_used` past `quota_bytes` (when that is non-zero) answers `403 quota_exceeded` and stores nothing. So does one that would take the library's owner past their account's quota (§18.3).
 
 ## 11. Browser clients
 
@@ -511,7 +519,7 @@ Registration makes the user's first library. `POST /libraries` makes another, em
 
 A library's name is trimmed, 1–255 bytes of UTF-8 with no control characters. It may contain `/`, since it is never part of a path, and need not be unique. Owners rename it with `PATCH /libraries/{id}`.
 
-Owners delete a library with `DELETE /libraries/{id}`, for every member at once: its tree, history and events go, and content no other library holds is collected later (§10.4). The caller must own another library (`409 last_library`), so every account keeps one.
+Owners delete a library with `DELETE /libraries/{id}`, for every member at once: its tree, history and events go, and content no other library holds is collected later (§10.4). The caller must own another library (`409 last_library`), so every account keeps one. Only an admin can delete an account's last library (§18.2).
 
 ### 16.2 Members and roles
 
@@ -547,3 +555,59 @@ Every directory carries `size` and `file_count`: the total size and the number o
 The server keeps them as it keeps Merkle hashes (§5.2): a write recomputes the directories it touched and their ancestors in the same transaction. A response is always current. A deleted directory keeps the totals it had when it was deleted, which is what restoring it would bring back.
 
 Sizes are not part of the Merkle hash, and changes to them are not events. A directory in an event's payload carries its totals when the event happened, and events stored before the server kept sizes carry none. A client that shows sizes takes them from listings and `GET` responses, or adds them up from its own synced copy of the tree, which gives the same totals as long as it counts a file in conflict by the same head.
+
+## 18. Accounts and administration
+
+Every account has a role on the server, separate from its roles in libraries (§16.2): `user`, or `admin`. Admins manage accounts and their quotas, and see and delete libraries. They cannot read anyone's files: the admin API shows a library's metadata, never its tree, and being an admin grants no access to a library. An admin uses their own libraries, and libraries shared with them, like anyone else.
+
+Access tokens are stateless, so every authenticated request also checks that its account still exists and is enabled. A deleted account's requests get `401 unauthorized` (`invalid_token`); a disabled one's get `403 account_disabled`, at once, whatever its token's expiry. Logout is the exception, so a disabled account can still sign out.
+
+### 18.1 The caller's account
+
+`GET /account` returns the caller's `id`, `name`, `email`, `role`, `created_at`, and their storage: `quota_bytes` (`0` = unlimited) and `used_bytes` (§18.3). A client MAY show admin screens to an account whose `role` is `admin`.
+
+### 18.2 Administration
+
+Everything under `/admin` is for admins; anyone else gets `403 forbidden`.
+
+- `GET /admin/users` lists accounts by email, with `q` (matched case-insensitively against name and email), `limit` (1–200, default 50) and `offset`. The response's `total` counts every match. Each account carries its `role`, its own `quota_bytes` (`null` for the server's), the `effective_quota_bytes` that applies, `used_bytes`, `library_count` (libraries it is a member of), `disabled` and `disabled_at`.
+- `POST /admin/users` with `{email, password, name, role?, quota_bytes?}` creates an account and its first library, as registering does. Inviting (§18.4) is usually better: the person chooses their own password.
+- `PATCH /admin/users/{id}` changes any of `name`, `email`, `password`, `role`, `disabled` and `quota_bytes`; fields left out stay as they are, and `quota_bytes: null` returns the account to the server's quota.
+- Disabling an account ends its sessions: its refresh tokens are deleted, its requests are refused (above), its download links (§10.3) and watch streams (§4.4) stop working, and signing in answers `403 account_disabled` once the password is right. Its libraries, files and memberships stay, and other members keep using shared libraries. Enabling it again lets it sign in.
+- Setting an account's password also ends its sessions, so it signs in again everywhere with the new password.
+- `DELETE /admin/users/{id}` deletes the account, with its devices, stars and sessions. A library it was the only member of is deleted with it. A library it was the only owner of passes to the remaining member with the highest role, the earliest to join among equals, who becomes an owner. The response counts both: `{deleted_libraries, transferred_libraries}`.
+- An admin can't disable or delete their own account (`409 own_account`). No change may leave the server without an active admin (`409 last_admin`): promote another account first.
+- `GET /admin/libraries` lists libraries by name, with `q` (matched against the name and the owner's name and email), `limit`, `offset` and `total` as above. Each carries its `owner` of record (§18.3), `member_count`, `size`, `file_count`, `bytes_used`, `quota_bytes` and `created_at`.
+- `GET /admin/libraries/{id}` adds `members`, as `GET /libraries/{id}/members` lists them (§16.2).
+- `DELETE /admin/libraries/{id}` deletes a library for every member, as an owner would (§16.1), even if it is someone's only library. Its members lose access (§16.3). An account left with no library can make one with `POST /libraries`.
+
+The first admin is made on the server's host, where the database is reachable: `gosync-admin invite -admin <email>` prints an invitation link (§18.4) whose account is an admin's, or `gosync-admin promote <email>` makes an existing account an admin. The same tool lists admins (`list`), demotes one (`demote <email>`) and re-enables a disabled account (`enable <email>`), which is how to recover when no admin can sign in.
+
+### 18.3 Account quotas
+
+A library's storage counts against its owner of record: its earliest owner, the `owner` that libraries show (§16.1). An account's `used_bytes` is the total `bytes_used` (§10.5) of the libraries it is the owner of record of, whoever uploaded the content. Libraries shared with it count against their own owners.
+
+An account's quota is the server's `USER_QUOTA` unless an admin sets another; `0` is unlimited. An upload that would take the owner of record past their quota answers `403 quota_exceeded` with `details.scope` = `owner`, and stores nothing; the library's own limit (§10.5) answers with `scope` = `library`. Uploads that count against one account are serialized while they're recorded, so together they can't pass its quota, even across several libraries and server instances.
+
+Usage can still exceed a quota: when an admin lowers it, or when a library passes to another owner. Nothing is deleted then; uploads are refused until usage falls back under the quota, when a library the account owns is deleted or passes to someone else, or content is collected (§10.4). Deleting files doesn't lower it, since their versions are kept.
+
+### 18.4 Signing up and invitations
+
+By default only admins add people: `POST /auth/register` without an invitation answers `403 registration_closed`. With `OPEN_REGISTRATION=true`, anyone who can reach the server may sign up. `GET /meta/protocol` says which as `open_registration`, so a client can offer signing up only where it works.
+
+An admin invites someone by email:
+
+- `POST /admin/invitations` with `{email, role?, quota_bytes?}` answers `201` with the `invitation` and a `token`. The token is for a link and isn't stored (only its SHA-256 is), so this is the only time it is shown. The web UI's link is `/#/invite/{token}`; the fragment never reaches a server's logs. `role` and `quota_bytes` are those of the account the invitation makes. `409 email_taken` if an account has the email.
+- Inviting an email again replaces its invitation: a new token, a new expiry, and the old link stops working. There is at most one invitation per email.
+- `GET /admin/invitations` lists invitations not yet accepted, newest first, with `q` (matched against the email), `limit`, `offset` and `total` as in §18.2. Each has its `id`, `email`, `role`, `quota_bytes`, `invited_by` (`null` when made with `gosync-admin`, or once that admin's account is deleted), `created_at` and `expires_at`. Expired ones stay listed until withdrawn or replaced.
+- `DELETE /admin/invitations/{id}` withdraws one; its link stops working.
+
+Invitations work for `INVITATION_TTL` (default 7 days). The server sends no email: the admin passes the link on.
+
+The person with the link:
+
+- `POST /auth/invitation` with `{invitation: token}` answers `{email, expires_at}`, for a page to show who the account is for. The token goes in the body rather than the path to keep it out of request logs.
+- `POST /auth/register` with `invitation` set makes the account. The `email` must be the invitation's (case aside), or the answer is `400 invalid_request` with `details.field` = `email`. The account gets the invitation's role and quota, and the invitation is used up in the same transaction, so a link makes one account however many try at once.
+- An unknown, expired, used or withdrawn token answers `404 invalid_invitation`, to both.
+
+Both share the per-address limit on signing in (§8). Invitations work the same with `OPEN_REGISTRATION=true`, for giving someone a role or quota from the start.

@@ -78,6 +78,12 @@ type Deps struct {
 	// Pushes stores push tokens; nil makes one that stores them and sends
 	// nothing.
 	Pushes *service.PushService
+	// UserQuota is accounts' default storage quota (USER_QUOTA), as
+	// reported by /account and /admin; 0 = unlimited. Blobs enforces it.
+	UserQuota int64
+	// InvitationTTL is how long invitation links work (INVITATION_TTL);
+	// zero means the default.
+	InvitationTTL time.Duration
 
 	JWTSecret string
 	Logger    *slog.Logger
@@ -155,11 +161,18 @@ func New(d Deps) http.Handler {
 	authRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("auth", d.AuthRateLimitBurst, d.AuthRateLimitPerMinute))
 	refreshRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("refresh", d.RefreshRateLimitBurst, d.RefreshRateLimitPerMinute))
 
-	authCtrl := controller.NewAuthController(d.Auth, !d.InsecureCookies)
+	if d.InvitationTTL == 0 {
+		d.InvitationTTL = config.Defaults.InvitationTTL()
+	}
+	invitations := service.NewInvitationService(d.DB, d.InvitationTTL)
+	authCtrl := controller.NewAuthController(d.Auth, invitations, !d.InsecureCookies)
 	if d.Pushes == nil {
 		d.Pushes = service.NewPushService(d.DB)
 	}
 	deviceCtrl := controller.NewDeviceController(d.Devices, d.Pushes)
+	accounts := service.NewAccountService(d.DB, d.UserQuota)
+	accountCtrl := controller.NewAccountController(accounts)
+	adminCtrl := controller.NewAdminController(service.NewAdminService(d.DB, d.Auth, d.Libraries, d.UserQuota), invitations)
 	libraryCtrls := libraryControllers{
 		library:   controller.NewLibraryController(d.Libraries),
 		directory: controller.NewDirectoryController(d.Directories),
@@ -171,7 +184,7 @@ func New(d Deps) http.Handler {
 		}),
 	}
 	minInterval, squashWindow := d.Files.VersionRules()
-	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize(), minInterval, squashWindow)
+	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize(), minInterval, squashWindow, d.Auth.OpenRegistration())
 
 	r.Route("/api/v1", func(api *AppRouter) {
 		api.Use(middleware.LimitBody(config.MaxRequestBodyBytes))
@@ -184,8 +197,15 @@ func New(d Deps) http.Handler {
 		api.Get("/downloads/{token}", libraryCtrls.content.Download)
 
 		api.Group(func(sub *AppRouter) {
-			sub.Use(requireAuth)
+			// Every request checks its account still exists and is
+			// enabled (PROTOCOL.md §18); logout, above, doesn't.
+			sub.Use(requireAuth, middleware.RequireAccount(accounts))
 
+			sub.Get("/account", accountCtrl.Get)
+			sub.Route("/admin", func(s *AppRouter) {
+				s.Use(middleware.RequireAdmin)
+				AdminRoutes(s, adminCtrl)
+			})
 			sub.Route("/devices", func(s *AppRouter) { DeviceRoutes(s, deviceCtrl) })
 			sub.Get("/stars", libraryCtrls.star.List)
 			sub.Route("/libraries", func(s *AppRouter) {

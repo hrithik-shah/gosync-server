@@ -23,14 +23,15 @@ const (
 )
 
 type AuthController struct {
-	auth *service.AuthService
+	auth        *service.AuthService
+	invitations *service.InvitationService
 	// secureCookie sets the cookie's Secure flag: off only for plain-HTTP
 	// deployments (COOKIE_SECURE=false).
 	secureCookie bool
 }
 
-func NewAuthController(auth *service.AuthService, secureCookie bool) *AuthController {
-	return &AuthController{auth: auth, secureCookie: secureCookie}
+func NewAuthController(auth *service.AuthService, invitations *service.InvitationService, secureCookie bool) *AuthController {
+	return &AuthController{auth: auth, invitations: invitations, secureCookie: secureCookie}
 }
 
 // Register handles POST /auth/register.
@@ -40,11 +41,26 @@ func (c *AuthController) Register(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 
-	reg, err := c.auth.Register(r.Context(), dto.RegisterInput{Email: req.Email, Name: req.Name, Password: req.Password})
+	reg, err := c.auth.Register(r.Context(), dto.RegisterInput{
+		Email: req.Email, Name: req.Name, Password: req.Password, Invitation: req.Invitation,
+	})
 	if err != nil {
 		return err
 	}
 	return httputil.WriteJSON(w, http.StatusCreated, payload.FromRegistration(reg))
+}
+
+// Invitation handles POST /auth/invitation: who a valid invitation is for.
+func (c *AuthController) Invitation(w http.ResponseWriter, r *http.Request) error {
+	var req payload.InvitationLookupRequest
+	if err := httputil.DecodeAndValidate(r, &req); err != nil {
+		return err
+	}
+	email, expires, err := c.invitations.Lookup(r.Context(), req.Invitation)
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, payload.InvitationLookupResponse{Email: email, ExpiresAt: expires})
 }
 
 // Login handles POST /auth/login.

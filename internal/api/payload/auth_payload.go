@@ -3,6 +3,8 @@
 package payload
 
 import (
+	"time"
+
 	"gosync/internal/api/dto"
 )
 
@@ -10,6 +12,19 @@ type RegisterRequest struct {
 	Email    string `json:"email" validate:"required,email,max=254"`
 	Password string `json:"password" validate:"required,min=8,max=72"`
 	Name     string `json:"name" validate:"required,min=1,max=255"`
+	// Invitation is an invitation's token (PROTOCOL.md §18.4).
+	Invitation string `json:"invitation" validate:"omitempty,max=128"`
+}
+
+// InvitationLookupRequest is POST /auth/invitation. The token travels in
+// the body, not the path, so it stays out of request logs.
+type InvitationLookupRequest struct {
+	Invitation string `json:"invitation" validate:"required,max=128"`
+}
+
+type InvitationLookupResponse struct {
+	Email     string    `json:"email"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 type RegisterResponse struct {

@@ -99,19 +99,22 @@ func (s *LibraryService) get(db *gorm.DB, userID, libraryID uuid.UUID) (dto.Libr
 }
 
 // LibraryRole returns the user's role in the library, or a not-found
-// error if they have none. It implements middleware.LibraryAuthorizer.
+// error if they have none. A disabled account has none anywhere, which
+// also ends its download links and watch streams. It implements
+// middleware.LibraryAuthorizer.
 func (s *LibraryService) LibraryRole(ctx context.Context, userID, libraryID uuid.UUID) (models.Role, error) {
-	var member models.LibraryMember
-	err := s.db.WithContext(ctx).
-		Where("library_id = ? AND user_id = ?", libraryID, userID).
-		Limit(1).Find(&member).Error
+	var roles []models.Role
+	err := s.db.WithContext(ctx).Raw(`
+		SELECT m.role FROM library_members m JOIN users u ON u.id = m.user_id
+		WHERE m.library_id = ? AND m.user_id = ? AND u.disabled_at IS NULL`, libraryID, userID).
+		Scan(&roles).Error
 	if err != nil {
 		return "", apperror.Internal("failed to look up library membership", err)
 	}
-	if member.Role == "" {
+	if len(roles) == 0 {
 		return "", apperror.NotFound("library not found")
 	}
-	return member.Role, nil
+	return roles[0], nil
 }
 
 // ── managing libraries (PROTOCOL.md §16) ──

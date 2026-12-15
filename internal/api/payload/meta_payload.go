@@ -17,4 +17,8 @@ type ProtocolInfo struct {
 	ChunkMaxSize           int    `json:"chunk_max_size"`
 	MinVersionIntervalMs   int64  `json:"min_version_interval_ms"`
 	MaxSquashWindowSeconds int64  `json:"max_squash_window_seconds"`
+
+	// OpenRegistration: anyone may sign up; otherwise only with an
+	// invitation (PROTOCOL.md §18.4).
+	OpenRegistration bool `json:"open_registration"`
 }

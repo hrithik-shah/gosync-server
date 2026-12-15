@@ -50,6 +50,11 @@ const (
 	CodeLastOwner           Code = "last_owner"
 	CodeLastLibrary         Code = "last_library"
 	CodeAlreadyMember       Code = "already_member"
+	CodeLastAdmin           Code = "last_admin"
+	CodeOwnAccount          Code = "own_account"
+	CodeAccountDisabled     Code = "account_disabled"
+	CodeRegistrationClosed  Code = "registration_closed"
+	CodeInvalidInvitation   Code = "invalid_invitation"
 	CodeInternal            Code = "internal_error"
 	CodeUnavailable         Code = "unavailable"
 )
@@ -205,6 +210,33 @@ func LastLibrary() *AppError {
 	return New(http.StatusConflict, CodeLastLibrary, "you can't delete the only library you own")
 }
 
+// LastAdmin refuses a change that would leave the server without an
+// active admin (PROTOCOL.md §18.2).
+func LastAdmin() *AppError {
+	return New(http.StatusConflict, CodeLastAdmin, "the server must keep at least one active admin")
+}
+
+// OwnAccount refuses an admin disabling or deleting their own account.
+func OwnAccount() *AppError {
+	return New(http.StatusConflict, CodeOwnAccount, "you can't disable or delete your own account")
+}
+
+// AccountDisabled: an admin disabled this account (PROTOCOL.md §18.2).
+func AccountDisabled() *AppError {
+	return New(http.StatusForbidden, CodeAccountDisabled, "this account is disabled")
+}
+
+// RegistrationClosed: signing up needs an invitation (PROTOCOL.md §18.4).
+func RegistrationClosed() *AppError {
+	return New(http.StatusForbidden, CodeRegistrationClosed, "signing up needs an invitation from an admin")
+}
+
+// InvalidInvitation: no invitation has this token, or it expired or was
+// used or withdrawn (PROTOCOL.md §18.4).
+func InvalidInvitation() *AppError {
+	return New(http.StatusNotFound, CodeInvalidInvitation, "this invitation isn't valid: it may have expired, been used or been withdrawn")
+}
+
 func AlreadyMember(userID uuid.UUID) *AppError {
 	return New(http.StatusConflict, CodeAlreadyMember, "this user is already a member of the library").
 		WithDetail("user_id", userID)
@@ -253,8 +285,20 @@ func FileConflict(heads []uuid.UUID) *AppError {
 		WithDetail("heads", heads)
 }
 
-func QuotaExceeded(quota, used int64) *AppError {
-	return New(http.StatusForbidden, CodeQuotaExceeded, "upload would exceed the library's quota").
+// Quota scopes, in details.scope: the library's own limit, or that of
+// the account its storage counts against (PROTOCOL.md §18.3).
+const (
+	QuotaLibrary = "library"
+	QuotaOwner   = "owner"
+)
+
+func QuotaExceeded(scope string, quota, used int64) *AppError {
+	msg := "upload would exceed the library's quota"
+	if scope == QuotaOwner {
+		msg = "upload would exceed the storage quota of the library's owner"
+	}
+	return New(http.StatusForbidden, CodeQuotaExceeded, msg).
+		WithDetail("scope", scope).
 		WithDetail("quota_bytes", quota).
 		WithDetail("used_bytes", used)
 }
