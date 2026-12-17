@@ -46,6 +46,16 @@ func TestValidateForServer(t *testing.T) {
 		{"APNs key without its ID", func(c *Config) { c.apnsKey, c.apnsTeamID, c.apnsTopic = "pem", "T", "app" }},
 		{"APNs topic without a key", func(c *Config) { c.apnsTopic = "app" }},
 		{"zero push interval", func(c *Config) { c.pushInterval = 0 }},
+		{"SMTP without a sender", func(c *Config) { setSMTP(c); c.smtpFrom = "" }},
+		{"SMTP sender that isn't an address", func(c *Config) { setSMTP(c); c.smtpFrom = "gosync" }},
+		{"SMTP without the web UI's address", func(c *Config) { setSMTP(c); c.publicURL = "" }},
+		{"web UI address without a scheme", func(c *Config) { setSMTP(c); c.publicURL = "gosync.example.com" }},
+		{"unknown SMTP TLS mode", func(c *Config) { setSMTP(c); c.smtpTLS = "ssl" }},
+		{"SMTP port out of range", func(c *Config) { setSMTP(c); c.smtpPort = 70000 }},
+		{"SMTP username without password", func(c *Config) { setSMTP(c); c.smtpPassword = "" }},
+		{"SMTP and a mail directory", func(c *Config) { setSMTP(c); c.mailDir = "/tmp/mail" }},
+		{"mail directory without the web UI's address", func(c *Config) { c.mailDir = "/tmp/mail" }},
+		{"sign-in codes without email", func(c *Config) { c.requireTwoFactor = true }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -86,6 +96,55 @@ func TestParseSize(t *testing.T) {
 		if got, err := ParseSize(in); err == nil {
 			t.Errorf("ParseSize(%q) = %d, want an error", in, got)
 		}
+	}
+}
+
+func setSMTP(c *Config) {
+	c.smtpHost, c.smtpFrom, c.publicURL = "smtp.example.com", "gosync <noreply@example.com>", "https://gosync.example.com"
+	c.smtpUsername, c.smtpPassword = "mailer", "secret"
+}
+
+func TestEmailSettings(t *testing.T) {
+	if Defaults.EmailEnabled() || Defaults.SMTPPort() != 587 || Defaults.SMTPTLS() != "starttls" || Defaults.RequireTwoFactor() {
+		t.Errorf("defaults: email %v, port %d, tls %q", Defaults.EmailEnabled(), Defaults.SMTPPort(), Defaults.SMTPTLS())
+	}
+	for _, edit := range []func(*Config){
+		setSMTP,
+		func(c *Config) { setSMTP(c); c.smtpUsername, c.smtpPassword = "", "" }, // a relay that needs no login
+		func(c *Config) { setSMTP(c); c.requireTwoFactor = true },
+		func(c *Config) { c.mailDir, c.publicURL = "/tmp/mail", "http://localhost:8000" },
+	} {
+		c := validConfig()
+		edit(&c)
+		if err := c.ValidateForServer(); err != nil {
+			t.Errorf("rejected a valid config: %v", err)
+		}
+	}
+
+	t.Setenv("SMTP_HOST", "smtp.example.com")
+	t.Setenv("SMTP_PORT", "465")
+	t.Setenv("SMTP_TLS", "TLS")
+	t.Setenv("SMTP_USERNAME", "mailer")
+	t.Setenv("SMTP_PASSWORD", "secret")
+	t.Setenv("SMTP_FROM", "gosync <noreply@example.com>")
+	t.Setenv("PUBLIC_URL", "https://gosync.example.com/")
+	t.Setenv("REQUIRE_TWO_FACTOR", "true")
+	if err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	c := Get()
+	if !c.EmailEnabled() || c.SMTPPort() != 465 || c.SMTPTLS() != "tls" || c.SMTPUsername() != "mailer" ||
+		c.PublicURL() != "https://gosync.example.com" || !c.RequireTwoFactor() {
+		t.Errorf("loaded %+v", c)
+	}
+	t.Setenv("SMTP_PORT", "submission")
+	if err := Load(); err == nil {
+		t.Error("accepted SMTP_PORT=submission")
+	}
+	t.Setenv("SMTP_PORT", "")
+	t.Setenv("REQUIRE_TWO_FACTOR", "maybe")
+	if err := Load(); err == nil {
+		t.Error("accepted REQUIRE_TWO_FACTOR=maybe")
 	}
 }
 

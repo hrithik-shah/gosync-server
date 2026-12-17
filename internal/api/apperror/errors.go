@@ -55,6 +55,12 @@ const (
 	CodeAccountDisabled     Code = "account_disabled"
 	CodeRegistrationClosed  Code = "registration_closed"
 	CodeInvalidInvitation   Code = "invalid_invitation"
+	CodeEmailLinkRequired   Code = "email_link_required"
+	CodeEmailUnverified     Code = "email_unverified"
+	CodeEmailDisabled       Code = "email_disabled"
+	CodeInvalidLink         Code = "invalid_link"
+	CodeWrongPassword       Code = "wrong_password"
+	CodeTwoFactorRequired   Code = "two_factor_required"
 	CodeInternal            Code = "internal_error"
 	CodeUnavailable         Code = "unavailable"
 )
@@ -68,6 +74,11 @@ const (
 
 	// ReasonInvalidCredentials is sent by login for a wrong email or password.
 	ReasonInvalidCredentials = "invalid_credentials"
+	// ReasonInvalidCode is a wrong sign-in code; the challenge still
+	// works. ReasonInvalidChallenge is one that expired, was used, or had
+	// too many wrong codes: sign in again (PROTOCOL.md §18.6).
+	ReasonInvalidCode      = "invalid_code"
+	ReasonInvalidChallenge = "invalid_challenge"
 )
 
 // AppError is an error that knows how it should be rendered to the client.
@@ -235,6 +246,41 @@ func RegistrationClosed() *AppError {
 // used or withdrawn (PROTOCOL.md §18.4).
 func InvalidInvitation() *AppError {
 	return New(http.StatusNotFound, CodeInvalidInvitation, "this invitation isn't valid: it may have expired, been used or been withdrawn")
+}
+
+// EmailLinkRequired: where the server sends email, signing up starts by
+// asking for a link (PROTOCOL.md §18.5).
+func EmailLinkRequired() *AppError {
+	return New(http.StatusForbidden, CodeEmailLinkRequired, "sign up with your email address: we email you a link to finish")
+}
+
+// EmailUnverified: the account's address isn't confirmed yet; a link to
+// confirm it was emailed (PROTOCOL.md §18.5).
+func EmailUnverified() *AppError {
+	return New(http.StatusForbidden, CodeEmailUnverified, "confirm your email address with the link we emailed you, then sign in")
+}
+
+// EmailDisabled: the request needs email, which this server doesn't send.
+func EmailDisabled() *AppError {
+	return New(http.StatusConflict, CodeEmailDisabled, "this server doesn't send email")
+}
+
+// InvalidLink: no emailed link has this token, or it expired or was used.
+func InvalidLink() *AppError {
+	return New(http.StatusNotFound, CodeInvalidLink, "this link isn't valid: it may have expired or been used")
+}
+
+// WrongPassword: a signed-in change that needs the password got the
+// wrong one.
+func WrongPassword() *AppError {
+	return New(http.StatusForbidden, CodeWrongPassword, "the password is wrong").
+		WithDetail("field", "password")
+}
+
+// TwoFactorRequired: the server asks every account for sign-in codes
+// (REQUIRE_TWO_FACTOR), so they can't be turned off.
+func TwoFactorRequired() *AppError {
+	return New(http.StatusConflict, CodeTwoFactorRequired, "this server asks every account for a sign-in code")
 }
 
 func AlreadyMember(userID uuid.UUID) *AppError {

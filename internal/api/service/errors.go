@@ -11,6 +11,9 @@ import (
 // wrapInternal passes AppErrors through and wraps anything else as a 500
 // with msg, keeping err as the logged cause.
 func wrapInternal(err error, msg string) error {
+	if err == nil {
+		return nil
+	}
 	var ae *apperror.AppError
 	if errors.As(err, &ae) {
 		return ae

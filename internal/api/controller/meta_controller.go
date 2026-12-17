@@ -16,11 +16,20 @@ type MetaController struct {
 	minVersionInterval time.Duration
 	maxSquashWindow    time.Duration
 	openRegistration   bool
+	email              bool
+	twoFactorRequired  bool
 }
 
-func NewMetaController(maxFileSize int64, minVersionInterval, maxSquashWindow time.Duration, openRegistration bool) *MetaController {
+// SignUp is how people get accounts and sign in, as /meta/protocol
+// reports it (PROTOCOL.md §18.4–18.6).
+type SignUp struct {
+	Open, Email, TwoFactorRequired bool
+}
+
+func NewMetaController(maxFileSize int64, minVersionInterval, maxSquashWindow time.Duration, signUp SignUp) *MetaController {
 	return &MetaController{maxFileSize: maxFileSize, minVersionInterval: minVersionInterval,
-		maxSquashWindow: maxSquashWindow, openRegistration: openRegistration}
+		maxSquashWindow: maxSquashWindow, openRegistration: signUp.Open,
+		email: signUp.Email, twoFactorRequired: signUp.TwoFactorRequired}
 }
 
 // Protocol handles GET /meta/protocol: the constants clients must agree
@@ -43,5 +52,7 @@ func (c *MetaController) Protocol(w http.ResponseWriter, r *http.Request) error 
 		MinVersionIntervalMs:   c.minVersionInterval.Milliseconds(),
 		MaxSquashWindowSeconds: int64(c.maxSquashWindow / time.Second),
 		OpenRegistration:       c.openRegistration,
+		Email:                  c.email,
+		TwoFactorRequired:      c.twoFactorRequired,
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -19,17 +20,20 @@ import (
 // Admins use it through the API, and gosync-admin to invite the first
 // admin. Accepting one is signing up with its token (AuthService.Register).
 type InvitationService struct {
-	db  *gorm.DB
-	ttl time.Duration
-	now func() time.Time
+	db    *gorm.DB
+	ttl   time.Duration
+	email *Email // nil: invitations aren't emailed
+	now   func() time.Time
 }
 
-func NewInvitationService(db *gorm.DB, ttl time.Duration) *InvitationService {
-	return &InvitationService{db: db, ttl: ttl, now: func() time.Time { return time.Now().UTC() }}
+// NewInvitationService makes invitations valid for ttl. With email, they
+// are also emailed (PROTOCOL.md §18.5).
+func NewInvitationService(db *gorm.DB, ttl time.Duration, email *Email) *InvitationService {
+	return &InvitationService{db: db, ttl: ttl, email: email, now: func() time.Time { return time.Now().UTC() }}
 }
 
 const invitationQuery = `
-SELECT i.id, i.email, i.role, i.quota_bytes, i.created_at, i.expires_at,
+SELECT i.id, i.email, i.role, i.quota_bytes, i.self_signup, i.created_at, i.expires_at,
        u.id AS inviter_id, u.name AS inviter_name, u.email AS inviter_email
 FROM invitations i LEFT JOIN users u ON u.id = i.invited_by`
 
@@ -38,6 +42,7 @@ type invitationRow struct {
 	Email        string
 	Role         models.UserRole
 	QuotaBytes   *int64
+	SelfSignup   bool
 	CreatedAt    time.Time
 	ExpiresAt    time.Time
 	InviterID    *uuid.UUID
@@ -47,7 +52,7 @@ type invitationRow struct {
 
 func (r invitationRow) dto() dto.Invitation {
 	out := dto.Invitation{
-		ID: r.ID, Email: r.Email, Role: r.Role, QuotaBytes: r.QuotaBytes,
+		ID: r.ID, Email: r.Email, Role: r.Role, QuotaBytes: r.QuotaBytes, SelfSignup: r.SelfSignup,
 		CreatedAt: r.CreatedAt.UTC(), ExpiresAt: r.ExpiresAt.UTC(),
 	}
 	if r.InviterID != nil {
@@ -65,6 +70,8 @@ func deref(s *string) string {
 
 // Create invites email, replacing any pending invitation for it, whose
 // link then stops working. by is the inviting admin; nil for gosync-admin.
+// Where the server has email, the invitation is emailed too; if that
+// fails, it's still made, with Emailed false, for the admin to pass on.
 func (s *InvitationService) Create(ctx context.Context, by *uuid.UUID, in dto.NewInvitation) (dto.InvitationLink, error) {
 	email := normalizeEmail(in.Email)
 	role := in.Role
@@ -92,7 +99,8 @@ func (s *InvitationService) Create(ctx context.Context, by *uuid.UUID, in dto.Ne
 			VALUES (@id, @email, @hash, @role, @quota, @by, @now, @expires)
 			ON CONFLICT (email) DO UPDATE SET
 				token_hash = EXCLUDED.token_hash, role = EXCLUDED.role, quota_bytes = EXCLUDED.quota_bytes,
-				invited_by = EXCLUDED.invited_by, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at
+				invited_by = EXCLUDED.invited_by, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at,
+				self_signup = false
 			RETURNING id`,
 			map[string]any{
 				"id": uuid.New(), "email": email, "hash": hashToken(token), "role": string(role),
@@ -106,7 +114,36 @@ func (s *InvitationService) Create(ctx context.Context, by *uuid.UUID, in dto.Ne
 	if err != nil {
 		return dto.InvitationLink{}, err
 	}
-	return dto.InvitationLink{Invitation: inv, Token: token}, nil
+	out := dto.InvitationLink{Invitation: inv, Token: token}
+	if s.email.Enabled() {
+		inviter := ""
+		if inv.InvitedBy != nil {
+			inviter = inv.InvitedBy.Name
+		}
+		if err := s.email.SendInvitation(ctx, email, inviter, token, s.ttl); err != nil {
+			slog.WarnContext(ctx, "couldn't email an invitation; the admin has its link", "err", err)
+		} else {
+			out.Emailed = true
+		}
+	}
+	return out, nil
+}
+
+// upsertSelfSignUp makes the invitation someone asked for by email
+// (PROTOCOL.md §18.5). If an admin had already invited the address, that
+// invitation stays, with its role and quota, and gets the new token: the
+// emailed link works and the admin's stops. Expired sign-ups are deleted.
+func upsertSelfSignUp(tx *gorm.DB, email, tokenHash string, now, expires time.Time) error {
+	if err := tx.Exec(`DELETE FROM invitations WHERE self_signup AND expires_at < ?`, now).Error; err != nil {
+		return err
+	}
+	return tx.Exec(`
+		INSERT INTO invitations (id, email, token_hash, role, self_signup, created_at, expires_at)
+		VALUES (@id, @email, @hash, 'user', true, @now, @expires)
+		ON CONFLICT (email) DO UPDATE SET
+			token_hash = EXCLUDED.token_hash,
+			expires_at = GREATEST(invitations.expires_at, EXCLUDED.expires_at)`,
+		map[string]any{"id": uuid.New(), "email": email, "hash": tokenHash, "now": now, "expires": expires}).Error
 }
 
 func (s *InvitationService) get(db *gorm.DB, id uuid.UUID) (dto.Invitation, error) {

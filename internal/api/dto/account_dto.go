@@ -16,6 +16,7 @@ type Account struct {
 	Role       models.UserRole
 	QuotaBytes int64 // effective: the account's own or the server's; 0 = unlimited
 	UsedBytes  int64 // total bytes_used of the libraries it is the owner of record of
+	TwoFactor  bool  // the account's own choice of sign-in codes (§18.6)
 	CreatedAt  time.Time
 }
 
@@ -31,7 +32,12 @@ type AdminUser struct {
 	UsedBytes           int64
 	LibraryCount        int64 // libraries the user is a member of
 	DisabledAt          *time.Time
-	CreatedAt           time.Time
+	// EmailVerified: the address is confirmed (§18.5). PendingEmail is a
+	// new one an admin gave the account, waiting to be confirmed.
+	EmailVerified bool
+	PendingEmail  *string
+	TwoFactor     bool
+	CreatedAt     time.Time
 }
 
 // NewUser is an account an admin creates.
@@ -48,6 +54,8 @@ type UserPatch struct {
 	Password *string
 	Role     *models.UserRole
 	Disabled *bool
+	// TwoFactor turns the account's sign-in codes on or off (§18.6).
+	TwoFactor *bool
 	// SetQuota changes the quota to QuotaBytes, where nil means the
 	// server's.
 	SetQuota   bool
@@ -100,6 +108,8 @@ type Invitation struct {
 	Role       models.UserRole
 	QuotaBytes *int64
 	InvitedBy  *UserSummary // nil once that admin's account is deleted
+	// SelfSignup: the person asked for it by email (PROTOCOL.md §18.5).
+	SelfSignup bool
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 }
@@ -108,4 +118,6 @@ type Invitation struct {
 type InvitationLink struct {
 	Invitation Invitation
 	Token      string
+	// Emailed reports whether the invitation was emailed (§18.5).
+	Emailed bool
 }

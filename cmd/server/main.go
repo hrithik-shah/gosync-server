@@ -13,11 +13,14 @@ import (
 	"syscall"
 	"time"
 
+	"gorm.io/gorm"
+
 	"gosync/internal/api/middleware"
 	"gosync/internal/api/router"
 	"gosync/internal/api/service"
 	"gosync/internal/config"
 	"gosync/internal/database"
+	"gosync/internal/mail"
 	"gosync/internal/push"
 	"gosync/internal/storage"
 )
@@ -105,10 +108,34 @@ func run() error {
 	} else {
 		slog.Info("push notifications: off (APNS_KEY is not set)")
 	}
-	if cfg.OpenRegistration() {
+	limits := service.NewRateLimits(db)
+	sender, err := mail.FromConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("email settings: %w", err)
+	}
+	var email *service.Email
+	switch {
+	case cfg.SMTPHost() != "":
+		email = service.NewEmail(sender, cfg.PublicURL(), limits)
+		slog.Info("email: on", "smtp", fmt.Sprintf("%s:%d", cfg.SMTPHost(), cfg.SMTPPort()), "tls", cfg.SMTPTLS(),
+			"from", cfg.SMTPFrom(), "links", cfg.PublicURL())
+	case cfg.MailDir() != "":
+		email = service.NewEmail(sender, cfg.PublicURL(), limits)
+		slog.Warn("email: written to MAIL_DIR, not sent; for development only", "dir", cfg.MailDir())
+	default:
+		slog.Info("email: off (SMTP_HOST is not set)")
+		warnTwoFactorWithoutEmail(ctx, db)
+	}
+	switch {
+	case cfg.OpenRegistration() && email != nil:
+		slog.Info("sign-up: open to anyone, finished from an emailed link (OPEN_REGISTRATION=true)")
+	case cfg.OpenRegistration():
 		slog.Info("sign-up: open to anyone (OPEN_REGISTRATION=true)")
-	} else {
+	default:
 		slog.Info("sign-up: by invitation from an admin")
+	}
+	if cfg.RequireTwoFactor() {
+		slog.Info("sign-in codes: required for every account (REQUIRE_TWO_FACTOR=true)")
 	}
 
 	files := service.NewFileService(db, broker)
@@ -122,6 +149,8 @@ func run() error {
 			RefreshTTL: cfg.RefreshTokenTimeout(),
 
 			OpenRegistration: cfg.OpenRegistration(),
+			Email:            email,
+			RequireTwoFactor: cfg.RequireTwoFactor(),
 		}),
 		Devices:       service.NewDeviceService(db, libraries),
 		Libraries:     libraries,
@@ -133,7 +162,7 @@ func run() error {
 		Pushes:        pushes,
 		UserQuota:     cfg.UserQuota(),
 		InvitationTTL: cfg.InvitationTTL(),
-		Limits:        service.NewRateLimits(db),
+		Limits:        limits,
 		JWTSecret:     cfg.JWTSecret(),
 		Logger:        logger,
 
@@ -189,6 +218,16 @@ func run() error {
 	}
 	slog.Info("server stopped")
 	return nil
+}
+
+// warnTwoFactorWithoutEmail says so when accounts asked for sign-in codes
+// but the server has no email to send them: they sign in with their
+// password alone until it has (PROTOCOL.md §18.6).
+func warnTwoFactorWithoutEmail(ctx context.Context, db *gorm.DB) {
+	var n int64
+	if err := db.WithContext(ctx).Raw(`SELECT count(*) FROM users WHERE two_factor`).Scan(&n).Error; err == nil && n > 0 {
+		slog.Warn("accounts with sign-in codes on sign in with just their password while email is off", "accounts", n)
+	}
 }
 
 func newLogger(cfg config.Config) (*slog.Logger, error) {

@@ -15,6 +15,7 @@ import (
 	"gosync/internal/api/payload"
 	"gosync/internal/api/router"
 	"gosync/internal/api/service"
+	"gosync/internal/mail"
 	"gosync/internal/storage"
 )
 
@@ -47,6 +48,21 @@ func WithLimits(maxFileSize, quota int64) func(*router.Deps) {
 // default outside tests (OPEN_REGISTRATION=false).
 func WithInviteOnly() func(*router.Deps) {
 	return func(d *router.Deps) { d.Auth.SetOpenRegistration(false) }
+}
+
+// EmailPublicURL is the web UI's address in emails from test servers.
+const EmailPublicURL = "https://web.example"
+
+// WithEmail gives the server email (PROTOCOL.md §18.5): it is kept in
+// box, with links to EmailPublicURL.
+func WithEmail(box *mail.Memory) func(*router.Deps) {
+	return func(d *router.Deps) { d.Auth.SetEmail(service.NewEmail(box, EmailPublicURL, d.Limits)) }
+}
+
+// WithRequireTwoFactor asks every account for a sign-in code
+// (REQUIRE_TWO_FACTOR). It needs WithEmail first.
+func WithRequireTwoFactor() func(*router.Deps) {
+	return func(d *router.Deps) { d.Auth.SetRequireTwoFactor(true) }
 }
 
 // WithUserQuota sets accounts' default storage quota (USER_QUOTA).

@@ -27,3 +27,16 @@ type AuthTokens struct {
 	RefreshToken string
 	ExpiresIn    time.Duration // access-token lifetime
 }
+
+// SignIn is what the right password gets: tokens, or where the account
+// needs a sign-in code, a challenge to answer with the code emailed to it
+// (PROTOCOL.md §18.6).
+type SignIn struct {
+	Tokens    AuthTokens
+	Challenge *Challenge
+}
+
+type Challenge struct {
+	Token     string
+	ExpiresIn time.Duration
+}

@@ -158,20 +158,20 @@ func New(d Deps) http.Handler {
 	if d.Limits == nil {
 		d.Limits = middleware.MemoryLimits()
 	}
-	authRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("auth", d.AuthRateLimitBurst, d.AuthRateLimitPerMinute))
-	refreshRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("refresh", d.RefreshRateLimitBurst, d.RefreshRateLimitPerMinute))
+	authRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("auth", d.AuthRateLimitBurst, float64(d.AuthRateLimitPerMinute)))
+	refreshRateLimit := middleware.RateLimitByIP(d.Limits.Limiter("refresh", d.RefreshRateLimitBurst, float64(d.RefreshRateLimitPerMinute)))
 
 	if d.InvitationTTL == 0 {
 		d.InvitationTTL = config.Defaults.InvitationTTL()
 	}
-	invitations := service.NewInvitationService(d.DB, d.InvitationTTL)
+	invitations := service.NewInvitationService(d.DB, d.InvitationTTL, d.Auth.Email())
 	authCtrl := controller.NewAuthController(d.Auth, invitations, !d.InsecureCookies)
 	if d.Pushes == nil {
 		d.Pushes = service.NewPushService(d.DB)
 	}
 	deviceCtrl := controller.NewDeviceController(d.Devices, d.Pushes)
 	accounts := service.NewAccountService(d.DB, d.UserQuota)
-	accountCtrl := controller.NewAccountController(accounts)
+	accountCtrl := controller.NewAccountController(accounts, d.Auth)
 	adminCtrl := controller.NewAdminController(service.NewAdminService(d.DB, d.Auth, d.Libraries, d.UserQuota), invitations)
 	libraryCtrls := libraryControllers{
 		library:   controller.NewLibraryController(d.Libraries),
@@ -184,7 +184,9 @@ func New(d Deps) http.Handler {
 		}),
 	}
 	minInterval, squashWindow := d.Files.VersionRules()
-	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize(), minInterval, squashWindow, d.Auth.OpenRegistration())
+	metaCtrl := controller.NewMetaController(d.Blobs.MaxFileSize(), minInterval, squashWindow, controller.SignUp{
+		Open: d.Auth.OpenRegistration(), Email: d.Auth.Email().Enabled(), TwoFactorRequired: d.Auth.RequireTwoFactor(),
+	})
 
 	r.Route("/api/v1", func(api *AppRouter) {
 		api.Use(middleware.LimitBody(config.MaxRequestBodyBytes))
@@ -202,6 +204,9 @@ func New(d Deps) http.Handler {
 			sub.Use(requireAuth, middleware.RequireAccount(accounts))
 
 			sub.Get("/account", accountCtrl.Get)
+			// Asks for the password, so it's limited like signing in.
+			sub.With(middleware.RateLimitByUser(d.Limits.Limiter("account-password", config.AuthRateLimitBurst, config.AuthRateLimitPerMinute))).
+				Patch("/account", accountCtrl.Update)
 			sub.Route("/admin", func(s *AppRouter) {
 				s.Use(middleware.RequireAdmin)
 				AdminRoutes(s, adminCtrl)

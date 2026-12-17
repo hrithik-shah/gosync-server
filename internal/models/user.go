@@ -28,6 +28,13 @@ type User struct {
 	QuotaBytes *int64
 	// DisabledAt is when an admin disabled the account; nil if active.
 	DisabledAt *time.Time
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	// EmailVerifiedAt is when Email was confirmed (PROTOCOL.md §18.5); nil
+	// for an account that signed up while the server had no email, which
+	// confirms its address at its next sign-in once it has.
+	EmailVerifiedAt *time.Time
+	// TwoFactor asks for an emailed code at every sign-in (§18.6), as
+	// REQUIRE_TWO_FACTOR does for every account.
+	TwoFactor bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }

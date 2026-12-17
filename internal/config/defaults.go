@@ -28,6 +28,9 @@ var Defaults = Config{
 	openRegistration: false, // accounts come from admins (PROTOCOL.md §18.4)
 	invitationTTL:    7 * 24 * time.Hour,
 
+	smtpPort: 587,
+	smtpTLS:  "starttls",
+
 	minVersionInterval:    2 * time.Second,
 	maxSquashWindow:       24 * time.Hour,
 	contentVerifyInterval: time.Minute,

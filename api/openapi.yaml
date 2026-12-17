@@ -73,7 +73,9 @@ paths:
         Signing up needs an invitation unless the server allows anyone to
         (`open_registration` in `GET /meta/protocol`; PROTOCOL.md §18.4). With one, the
         email must be the invitation's, the account gets its role and quota, and the
-        invitation is used up.
+        invitation is used up. Where the server sends email (`email` in `GET
+        /meta/protocol`), signing up without an invitation starts with `POST /auth/signup`
+        instead, which emails one (PROTOCOL.md §18.5).
       requestBody:
         required: true
         content:
@@ -88,13 +90,93 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403':
-          description: '`registration_closed`: signing up needs an invitation'
+          description: |
+            `registration_closed`: signing up needs an invitation. `email_link_required`:
+            this server signs people up by email; use `POST /auth/signup`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '404': { $ref: '#/components/responses/InvalidInvitation' }
         '409':
           description: '`email_taken`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/signup:
+    post:
+      tags: [auth]
+      operationId: signUp
+      security: []
+      summary: Email a link to finish signing up
+      description: |
+        Where anyone may sign up and the server sends email (`open_registration` and `email`
+        in `GET /meta/protocol`), signing up starts here: the address gets a link, valid for
+        24 hours, to the page that accepts an invitation (`/#/invite/{token}`), where the
+        person chooses a name and password (PROTOCOL.md §18.5). An address that already has
+        an account is told so instead. The answer is `202` either way, and also when the
+        address has had too many of these emails lately (3, then one every 10 minutes), so
+        it never reveals who has an account. Shares the sign-in rate limit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email, maxLength: 254 }
+      responses:
+        '202': { description: The email is on its way (or wasn't needed). }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403':
+          description: '`registration_closed`: only admins add people here'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409': { $ref: '#/components/responses/EmailDisabled' }
+        '503': { $ref: '#/components/responses/EmailUnavailable' }
+
+  /auth/verify-email:
+    post:
+      tags: [auth]
+      operationId: verifyEmail
+      security: []
+      summary: Confirm an email address
+      description: |
+        Confirms the address an emailed link went to (PROTOCOL.md §18.5); the web UI's link
+        is `/#/verify/{token}`. Signing in then works. A new address an admin gave the
+        account replaces the old one now. Confirming doesn't sign in. Shares the sign-in
+        rate limit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, maxLength: 128, description: The token from the link. }
+      responses:
+        '200':
+          description: Confirmed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [email]
+                properties:
+                  email: { type: string, format: email, description: The account's address now. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404':
+          description: '`invalid_link`: no link has this token, or it expired or was used'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`email_taken`: another account has taken the address meanwhile'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -137,6 +219,12 @@ paths:
       tags: [auth]
       operationId: login
       security: []
+      description: |
+        Where the server sends email, an account whose address isn't confirmed gets `403
+        email_unverified`, and a link to confirm it is emailed (PROTOCOL.md §18.5). An
+        account with sign-in codes on (or every account, with `two_factor_required`) gets
+        `202` with a challenge, and a code is emailed; finish with `POST /auth/login/code`
+        (§18.6). Both only once the password is right.
       requestBody:
         required: true
         content:
@@ -147,6 +235,66 @@ paths:
           description: |
             OK. With `refresh_in_cookie`, the refresh token is set in the
             session cookie and left out of the body.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '202':
+          description: The password is right; a sign-in code was emailed to the account.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Challenge' }
+        '429':
+          description: |
+            `rate_limited`: too many sign-in attempts from this address, or (with
+            `details.scope` = `email`) too many codes emailed to this account lately.
+          headers:
+            Retry-After:
+              description: Seconds until a retry can succeed.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `account_disabled`: an admin disabled the account. `email_unverified`: confirm
+            the address with the link just emailed to it, then sign in again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/EmailUnavailable' }
+
+  /auth/login/code:
+    post:
+      tags: [auth]
+      operationId: loginCode
+      security: []
+      summary: Finish signing in with the emailed code
+      description: |
+        Answers login's challenge with the code emailed to the account (PROTOCOL.md §18.6).
+        A wrong code is `401` with `details.reason` = `invalid_code` and `details.attempts_left`;
+        after 5, or 10 minutes, or once used, the challenge stops working
+        (`invalid_challenge`): sign in again. Shares the sign-in rate limit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge, code]
+              properties:
+                challenge: { type: string, maxLength: 128 }
+                code: { type: string, maxLength: 16, description: 'The 6 digits; spaces and dashes are ignored.' }
+                refresh_in_cookie:
+                  type: boolean
+                  default: false
+                  description: As for login.
+      responses:
+        '200':
+          description: Signed in
           headers:
             Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
           content:
@@ -223,6 +371,43 @@ paths:
               schema: { $ref: '#/components/schemas/Account' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/AccountDisabled' }
+    patch:
+      tags: [account]
+      operationId: updateAccount
+      description: |
+        Turns the caller's sign-in codes on or off (PROTOCOL.md §18.6), with their password.
+        Limited per account like signing in.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [two_factor, password]
+              properties:
+                two_factor: { type: boolean }
+                password: { type: string, maxLength: 72 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`wrong_password`, or `account_disabled`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `email_disabled`: the server doesn't send email, so codes can't be turned on.
+            `two_factor_required`: the server asks every account for codes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   # ───────────────────────────── admin ─────────────────────────────
   /admin/users:
@@ -296,7 +481,10 @@ paths:
         Changes an account; fields left out stay as they are. Disabling an account or
         setting its password ends its sessions. `409 last_admin` if the change would leave
         no active admin, `409 own_account` for disabling the caller's own account, `409
-        email_taken` if the email is in use.
+        email_taken` if the email is in use. Where the server sends email, a new `email`
+        is emailed a link and replaces the old one once it's opened; until then it's the
+        account's `pending_email` (PROTOCOL.md §18.5). `409 email_disabled` for turning
+        `two_factor` on where the server has no email.
       requestBody:
         required: true
         content:
@@ -313,6 +501,7 @@ paths:
         '403': { $ref: '#/components/responses/AdminOnly' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/EmailUnavailable' }
     delete:
       tags: [admin]
       operationId: adminDeleteUser
@@ -425,7 +614,8 @@ paths:
         Invites someone by email (PROTOCOL.md §18.4). The answer carries the token for the
         link, which isn't stored and isn't shown again. Inviting an email again replaces its
         invitation, and the old link stops working. `409 email_taken` if an account has
-        the email.
+        the email. Where the server sends email, the invitation is emailed too; `emailed`
+        says whether that worked (§18.5).
       requestBody:
         required: true
         content:
@@ -438,12 +628,15 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [invitation, token]
+                required: [invitation, token, emailed]
                 properties:
                   invitation: { $ref: '#/components/schemas/Invitation' }
                   token:
                     type: string
                     description: For the link; the web UI's is `/#/invite/{token}`.
+                  emailed:
+                    type: boolean
+                    description: The invitation was emailed. `false` where the server has no email, or sending failed; pass the link on yourself.
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/AdminOnly' }
@@ -1746,7 +1939,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Unauthorized:
-      description: '`unauthorized`; `details.reason` is `token_expired` (refresh and retry), `invalid_token` or `missing_token`, or `invalid_credentials` (login only: wrong email or password)'
+      description: '`unauthorized`; `details.reason` is `token_expired` (refresh and retry), `invalid_token` or `missing_token`, `invalid_credentials` (login only: wrong email or password), or for a sign-in code, `invalid_code` (try again; `details.attempts_left`) or `invalid_challenge` (sign in again)'
       headers:
         WWW-Authenticate:
           schema: { type: string, example: 'Bearer realm="gosync"' }
@@ -1755,6 +1948,16 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
     Forbidden:
       description: '`device_revoked`, `device_not_owned`, or `forbidden` (library role too low for this action)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    EmailDisabled:
+      description: '`email_disabled`: the server doesn''t send email'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    EmailUnavailable:
+      description: '`unavailable`: the email couldn''t be sent; nothing changed. Try again later'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -1791,6 +1994,7 @@ components:
         - `last_library`: deleting the only library the caller owns
         - `already_member`: the account is already a member; `details.user_id` names it
         - `email_taken`: another account has this email
+        - `email_disabled`: the change needs email, which the server doesn't send
         - `last_admin`: the change would leave the server without an active admin (PROTOCOL.md §18.2)
         - `own_account`: an admin can't disable or delete their own account
       content:
@@ -1919,6 +2123,16 @@ components:
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         default_library_id: { $ref: '#/components/schemas/UUID' }
+    Challenge:
+      type: object
+      required: [challenge, expires_in]
+      properties:
+        challenge:
+          type: string
+          description: Send it with the emailed code to `POST /auth/login/code`.
+        expires_in:
+          type: integer
+          description: Seconds the challenge and code work for.
     LoginRequest:
       type: object
       required: [email, password]
@@ -2104,10 +2318,13 @@ components:
           format: int64
           minimum: 0
           description: Total `bytes_used` of the libraries the account is the owner of record of (the `owner` they show), PROTOCOL.md §18.3.
+        two_factor:
+          type: boolean
+          description: The account asked for a sign-in code at every sign-in (PROTOCOL.md §18.6). Codes are needed anyway where `two_factor_required`.
         created_at: { type: string, format: date-time }
     AdminUser:
       type: object
-      required: [id, name, email, role, quota_bytes, effective_quota_bytes, used_bytes, library_count, disabled, disabled_at, created_at]
+      required: [id, name, email, role, quota_bytes, effective_quota_bytes, used_bytes, library_count, disabled, disabled_at, email_verified, pending_email, two_factor, created_at]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         name: { type: string }
@@ -2135,6 +2352,17 @@ components:
           description: Libraries the account is a member of.
         disabled: { type: boolean }
         disabled_at: { type: string, format: date-time, nullable: true }
+        email_verified:
+          type: boolean
+          description: The address is confirmed (PROTOCOL.md §18.5). Unconfirmed ones signed up while the server had no email.
+        pending_email:
+          type: string
+          format: email
+          nullable: true
+          description: A new address an admin gave the account, waiting for its link to be opened.
+        two_factor:
+          type: boolean
+          description: The account's own choice of sign-in codes (PROTOCOL.md §18.6).
         created_at: { type: string, format: date-time }
     CreateUserRequest:
       type: object
@@ -2168,11 +2396,14 @@ components:
           description: That account's quota; leave out or `null` for the server's.
     Invitation:
       type: object
-      required: [id, email, role, quota_bytes, invited_by, created_at, expires_at]
+      required: [id, email, role, quota_bytes, invited_by, self_signup, created_at, expires_at]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         email: { type: string, format: email }
         role: { type: string, enum: [user, admin] }
+        self_signup:
+          type: boolean
+          description: The person asked for it, signing up by email (PROTOCOL.md §18.5).
         quota_bytes:
           type: integer
           format: int64
@@ -2201,6 +2432,9 @@ components:
         disabled:
           type: boolean
           description: A disabled account can't sign in, and its sessions end at once.
+        two_factor:
+          type: boolean
+          description: Turns the account's sign-in codes on or off (PROTOCOL.md §18.6).
         quota_bytes:
           type: integer
           format: int64
@@ -2772,3 +3006,11 @@ components:
         open_registration:
           type: boolean
           description: Anyone may sign up; otherwise only with an invitation from an admin (PROTOCOL.md §18.4).
+        email:
+          type: boolean
+          description: |
+            The server sends email: signing up starts with `POST /auth/signup`, addresses are
+            confirmed, and sign-in codes can be turned on (PROTOCOL.md §18.5, §18.6).
+        two_factor_required:
+          type: boolean
+          description: Every sign-in needs a code emailed to the account (PROTOCOL.md §18.6).

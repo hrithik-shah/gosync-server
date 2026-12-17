@@ -2,13 +2,14 @@
 // the first admin and for recovering when none can sign in (PROTOCOL.md
 // §18.2, §18.4).
 //
-//	admin invite [-admin] [-url base] <email>   invite someone; prints the link
+//	admin invite [-admin] [-url base] <email>   invite someone; prints the link, and emails it where the server has email
 //	admin list                                  list the admins
 //	admin promote <email>                       make an account an admin
 //	admin demote <email>                        make an admin an ordinary user again
 //	admin enable <email>                        re-enable a disabled account
 //
-// It reads the same POSTGRES_* and INVITATION_TTL settings as the server.
+// It reads the same POSTGRES_*, INVITATION_TTL and email settings
+// (SMTP_*, MAIL_DIR, PUBLIC_URL) as the server.
 package main
 
 import (
@@ -28,9 +29,11 @@ import (
 	"gorm.io/gorm"
 
 	"gosync/internal/api/dto"
+	"gosync/internal/api/middleware"
 	"gosync/internal/api/service"
 	"gosync/internal/config"
 	"gosync/internal/database"
+	"gosync/internal/mail"
 	"gosync/internal/models"
 )
 
@@ -38,8 +41,9 @@ const usage = `usage: gosync-admin <command>
 
   invite [-admin] [-url base] <email>
                     invite someone and print the link that makes their
-                    account; -admin makes it an admin's, and -url is the
-                    web UI's address (default http://localhost:8000)
+                    account, and email it where the server has email;
+                    -admin makes it an admin's, and -url is the web UI's
+                    address (default PUBLIC_URL, else http://localhost:8000)
   list              list the admins
   promote <email>   make an account an admin
   demote <email>    make an admin an ordinary user again
@@ -61,7 +65,7 @@ func run() error {
 	inviteFlags := flag.NewFlagSet("invite", flag.ContinueOnError)
 	inviteFlags.SetOutput(io.Discard)
 	asAdmin := inviteFlags.Bool("admin", false, "")
-	baseURL := inviteFlags.String("url", "http://localhost:8000", "")
+	baseURL := inviteFlags.String("url", "", "")
 	if command == "invite" {
 		if err := inviteFlags.Parse(args); err != nil {
 			fmt.Fprintln(os.Stderr, usage)
@@ -134,7 +138,25 @@ func invite(ctx context.Context, db *gorm.DB, email string, asAdmin bool, baseUR
 	if asAdmin {
 		in.Role = models.UserRoleAdmin
 	}
-	link, err := service.NewInvitationService(db, config.Get().InvitationTTL()).Create(ctx, nil, in)
+	cfg := config.Get()
+	if baseURL == "" {
+		baseURL = cfg.PublicURL()
+	}
+	if baseURL == "" {
+		baseURL = "http://localhost:8000"
+	}
+	var mailer *service.Email
+	if cfg.EmailEnabled() {
+		if err := cfg.ValidateEmail(); err != nil {
+			return err
+		}
+		sender, err := mail.FromConfig(cfg)
+		if err != nil {
+			return err
+		}
+		mailer = service.NewEmail(sender, cfg.PublicURL(), middleware.MemoryLimits())
+	}
+	link, err := service.NewInvitationService(db, cfg.InvitationTTL(), mailer).Create(ctx, nil, in)
 	if err != nil {
 		return err
 	}
@@ -145,6 +167,12 @@ func invite(ctx context.Context, db *gorm.DB, email string, asAdmin bool, baseUR
 	fmt.Printf("Invited %s to make %s. This link works once, until %s:\n\n  %s/#/invite/%s\n\n",
 		link.Invitation.Email, as, link.Invitation.ExpiresAt.Format("2 Jan 2006 15:04 MST"),
 		strings.TrimRight(baseURL, "/"), link.Token)
+	switch {
+	case link.Emailed:
+		fmt.Printf("Emailed it to %s too.\n", link.Invitation.Email)
+	case mailer != nil:
+		fmt.Println("Couldn't email it (see the warning above): pass the link on yourself.")
+	}
 	fmt.Println("Open it in a browser to choose a name and password. Inviting the same email again replaces the link.")
 	return nil
 }

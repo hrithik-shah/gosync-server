@@ -70,11 +70,60 @@ func (c *AuthController) Login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	tokens, err := c.auth.Login(r.Context(), req.Email, req.Password)
+	in, err := c.auth.Login(r.Context(), req.Email, req.Password)
+	if err != nil {
+		return err
+	}
+	if in.Challenge != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		return httputil.WriteJSON(w, http.StatusAccepted, payload.ChallengeResponse{
+			Challenge: in.Challenge.Token, ExpiresIn: int64(in.Challenge.ExpiresIn.Seconds()),
+		})
+	}
+	return c.writeTokens(w, in.Tokens, req.RefreshInCookie)
+}
+
+// LoginCode handles POST /auth/login/code: the second step of signing in
+// where the account needs a code (PROTOCOL.md §18.6).
+func (c *AuthController) LoginCode(w http.ResponseWriter, r *http.Request) error {
+	var req payload.LoginCodeRequest
+	if err := httputil.DecodeAndValidate(r, &req); err != nil {
+		return err
+	}
+	tokens, err := c.auth.CompleteSignIn(r.Context(), req.Challenge, req.Code)
 	if err != nil {
 		return err
 	}
 	return c.writeTokens(w, tokens, req.RefreshInCookie)
+}
+
+// SignUp handles POST /auth/signup: it emails a link to finish signing
+// up (PROTOCOL.md §18.5). The answer is 202 whether or not the address
+// has an account.
+func (c *AuthController) SignUp(w http.ResponseWriter, r *http.Request) error {
+	var req payload.SignUpRequest
+	if err := httputil.DecodeAndValidate(r, &req); err != nil {
+		return err
+	}
+	if err := c.auth.SignUp(r.Context(), req.Email); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusAccepted)
+	return nil
+}
+
+// VerifyEmail handles POST /auth/verify-email: it confirms the address an
+// emailed link went to (PROTOCOL.md §18.5).
+func (c *AuthController) VerifyEmail(w http.ResponseWriter, r *http.Request) error {
+	var req payload.VerifyEmailRequest
+	if err := httputil.DecodeAndValidate(r, &req); err != nil {
+		return err
+	}
+	email, err := c.auth.ConfirmEmail(r.Context(), req.Token)
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, payload.VerifyEmailResponse{Email: email})
 }
 
 // Refresh handles POST /auth/refresh. A refresh token in the body is

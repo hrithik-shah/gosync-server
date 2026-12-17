@@ -108,10 +108,11 @@ func TestRefreshConcurrentRotation(t *testing.T) {
 	s.register(t, "race@example.com")
 	ctx := context.Background()
 
-	tokens, err := s.auth.Login(ctx, "race@example.com", password)
+	in, err := s.auth.Login(ctx, "race@example.com", password)
 	if err != nil {
 		t.Fatal(err)
 	}
+	tokens := in.Tokens
 
 	const n = 8
 	// Open n connections first. Otherwise the first refresh finishes on
@@ -167,10 +168,11 @@ func TestRefreshExpired(t *testing.T) {
 	s.register(t, "old@example.com")
 	ctx := context.Background()
 
-	tokens, err := s.auth.Login(ctx, "old@example.com", password)
+	in, err := s.auth.Login(ctx, "old@example.com", password)
 	if err != nil {
 		t.Fatal(err)
 	}
+	tokens := in.Tokens
 	s.db.Model(&models.RefreshToken{}).Where("1 = 1").Update("expires_at", time.Now().Add(-time.Second))
 
 	if _, err := s.auth.Refresh(ctx, tokens.RefreshToken); code(err) != apperror.CodeUnauthorized {

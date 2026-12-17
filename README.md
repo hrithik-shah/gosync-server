@@ -28,6 +28,9 @@ quickly, and stores each file's full version history, conflicts included.
   every library's name, owner, people and size, and delete it. They can't
   read anyone's files. People join by invitation unless sign-up is opened
   to anyone.
+- **Email:** with an SMTP server, invitations are emailed, people sign up
+  from an emailed link, accounts confirm their address, and anyone can
+  turn on sign-in codes sent by email (or the server can require them).
 - **Push:** iPhones can't hold a watch stream while suspended, so the
   server pushes through APNs when a library changes, and the File Provider
   extension syncs without the app opening. Pushes to a device are
@@ -73,7 +76,8 @@ end to end. Content is stored in the `blob_data` volume.
 **The first account:** signing up needs an invitation from an admin, so
 invite yourself as the first admin from the server's host. It prints a
 link to open in the web UI (`-url` gives its address; the default is
-http://localhost:8000), where you choose a name and password:
+`PUBLIC_URL`, else http://localhost:8000), where you choose a name and
+password, and emails it too where the server has email:
 
 ```bash
 docker compose exec app gosync-admin invite -admin you@example.com
@@ -86,6 +90,30 @@ anyone who can reach the server sign up instead; invitation links last
 demotes one (`demote`) and re-enables a disabled account (`enable`).
 `USER_QUOTA` sets every account's default storage quota, counting the
 libraries it owns; admins can give an account another (PROTOCOL.md §18).
+
+**Email:** set `SMTP_HOST`, `SMTP_PORT`, `SMTP_TLS`, `SMTP_USERNAME`,
+`SMTP_PASSWORD` and `SMTP_FROM` for your SMTP server, and `PUBLIC_URL` to
+the web UI's address for the links in emails. Then:
+
+- admins' invitations are emailed (the link can still be copied);
+- with `OPEN_REGISTRATION=true`, people sign up by entering their email
+  and finishing from the link they're sent, which proves the address is
+  theirs;
+- an account confirms its address before it signs in, and an admin's
+  change of address takes effect once the new one is confirmed;
+- each person can turn on sign-in codes in Settings, emailed at every
+  sign-in; `REQUIRE_TWO_FACTOR=true` makes them everyone's.
+
+To try it without an SMTP server, catch the mail in Mailpit and read it at
+http://localhost:8025: set `SMTP_HOST=mailpit`, `SMTP_PORT=1025`,
+`SMTP_TLS=none`, `SMTP_FROM` and `PUBLIC_URL`, then
+
+```bash
+docker compose --profile mail up -d --build --wait
+```
+
+Outside Docker, `MAIL_DIR` writes each email to a file instead
+(PROTOCOL.md §18.5–18.6).
 
 **S3 storage:** set `STORAGE_BACKEND=s3` and the `S3_*` settings, pointing
 at any S3-compatible store, or run the bundled single-node Garage:
@@ -159,6 +187,7 @@ Integration tests create a fresh database for each test on the Postgres at
 | `internal/merkle`, `internal/chunker` | The Merkle hash format and the content-defined chunker |
 | `internal/storage` | Content storage: local disk, S3, and a pool of buckets |
 | `internal/push` | The APNs client, and a fake APNs server for tests (`pushtest`) |
+| `internal/mail` | Sending email over SMTP, or into a directory |
 | `internal/database/migrations` | SQL migrations (goose) |
 | `internal/testclient`, `internal/testutil` | The reference client, test servers, contract checks and invariants |
 | `deploy/garage` | The bundled Garage's config and setup script |

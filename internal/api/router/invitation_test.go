@@ -65,7 +65,7 @@ func TestInviteOnly(t *testing.T) {
 	register(srv, "walk-in@example.com", "").Expect(t, 403, "registration_closed")
 
 	// The first admin, as gosync-admin invites them.
-	first, err := service.NewInvitationService(srv.DB, time.Hour).
+	first, err := service.NewInvitationService(srv.DB, time.Hour, nil).
 		Create(context.Background(), nil, dto.NewInvitation{Email: " Boss@Example.com ", Role: models.UserRoleAdmin})
 	if err != nil {
 		t.Fatal(err)

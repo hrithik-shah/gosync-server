@@ -15,14 +15,22 @@ type AccountResponse struct {
 	Role       string    `json:"role"`
 	QuotaBytes int64     `json:"quota_bytes"`
 	UsedBytes  int64     `json:"used_bytes"`
+	TwoFactor  bool      `json:"two_factor"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
 func FromAccount(a dto.Account) AccountResponse {
 	return AccountResponse{
 		ID: a.ID.String(), Name: a.Name, Email: a.Email, Role: string(a.Role),
-		QuotaBytes: a.QuotaBytes, UsedBytes: a.UsedBytes, CreatedAt: a.CreatedAt,
+		QuotaBytes: a.QuotaBytes, UsedBytes: a.UsedBytes, TwoFactor: a.TwoFactor, CreatedAt: a.CreatedAt,
 	}
+}
+
+// UpdateAccountRequest is PATCH /account: changes to the caller's own
+// account that need their password (PROTOCOL.md §18.6).
+type UpdateAccountRequest struct {
+	TwoFactor *bool  `json:"two_factor" validate:"required"`
+	Password  string `json:"password" validate:"required,max=72"`
 }
 
 // AdminUser is an account in the admin API (PROTOCOL.md §18.2).
@@ -37,6 +45,9 @@ type AdminUser struct {
 	LibraryCount        int64      `json:"library_count"`
 	Disabled            bool       `json:"disabled"`
 	DisabledAt          *time.Time `json:"disabled_at"`
+	EmailVerified       bool       `json:"email_verified"`
+	PendingEmail        *string    `json:"pending_email"`
+	TwoFactor           bool       `json:"two_factor"`
 	CreatedAt           time.Time  `json:"created_at"`
 }
 
@@ -57,11 +68,12 @@ type CreateUserRequest struct {
 // UpdateUserRequest is PATCH /admin/users/{user_id}. Absent fields stay
 // as they are.
 type UpdateUserRequest struct {
-	Name     *string `json:"name" validate:"omitnil,min=1,max=255"`
-	Email    *string `json:"email" validate:"omitnil,email,max=254"`
-	Password *string `json:"password" validate:"omitnil,min=8,max=72"`
-	Role     *string `json:"role" validate:"omitnil,oneof=user admin"`
-	Disabled *bool   `json:"disabled"`
+	Name      *string `json:"name" validate:"omitnil,min=1,max=255"`
+	Email     *string `json:"email" validate:"omitnil,email,max=254"`
+	Password  *string `json:"password" validate:"omitnil,min=8,max=72"`
+	Role      *string `json:"role" validate:"omitnil,oneof=user admin"`
+	Disabled  *bool   `json:"disabled"`
+	TwoFactor *bool   `json:"two_factor"`
 	// QuotaBytes: a number sets the account's quota, null returns it to
 	// the server's.
 	QuotaBytes NullableInt64 `json:"quota_bytes"`
@@ -120,7 +132,8 @@ func FromAdminUser(u dto.AdminUser) AdminUser {
 	return AdminUser{
 		ID: u.ID.String(), Name: u.Name, Email: u.Email, Role: string(u.Role),
 		QuotaBytes: u.QuotaBytes, EffectiveQuotaBytes: u.EffectiveQuotaBytes, UsedBytes: u.UsedBytes,
-		LibraryCount: u.LibraryCount, Disabled: u.DisabledAt != nil, DisabledAt: u.DisabledAt, CreatedAt: u.CreatedAt,
+		LibraryCount: u.LibraryCount, Disabled: u.DisabledAt != nil, DisabledAt: u.DisabledAt,
+		EmailVerified: u.EmailVerified, PendingEmail: u.PendingEmail, TwoFactor: u.TwoFactor, CreatedAt: u.CreatedAt,
 	}
 }
 
@@ -159,6 +172,7 @@ type Invitation struct {
 	Role       string       `json:"role"`
 	QuotaBytes *int64       `json:"quota_bytes"` // null: the server's
 	InvitedBy  *UserSummary `json:"invited_by"`  // null once that admin is deleted
+	SelfSignup bool         `json:"self_signup"` // asked for by email (§18.5)
 	CreatedAt  time.Time    `json:"created_at"`
 	ExpiresAt  time.Time    `json:"expires_at"`
 }
@@ -174,6 +188,7 @@ type CreateInvitationRequest struct {
 type CreateInvitationResponse struct {
 	Invitation Invitation `json:"invitation"`
 	Token      string     `json:"token"`
+	Emailed    bool       `json:"emailed"`
 }
 
 type ListInvitationsResponse struct {
@@ -183,7 +198,7 @@ type ListInvitationsResponse struct {
 
 func FromInvitation(i dto.Invitation) Invitation {
 	out := Invitation{
-		ID: i.ID.String(), Email: i.Email, Role: string(i.Role), QuotaBytes: i.QuotaBytes,
+		ID: i.ID.String(), Email: i.Email, Role: string(i.Role), QuotaBytes: i.QuotaBytes, SelfSignup: i.SelfSignup,
 		CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt,
 	}
 	if i.InvitedBy != nil {

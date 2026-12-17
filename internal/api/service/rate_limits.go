@@ -16,8 +16,8 @@ type RateLimits struct{ db *gorm.DB }
 
 func NewRateLimits(db *gorm.DB) *RateLimits { return &RateLimits{db: db} }
 
-func (r *RateLimits) Limiter(name string, burst, perMinute int) middleware.Limiter {
-	rate := float64(perMinute) / 60
+func (r *RateLimits) Limiter(name string, burst int, perMinute float64) middleware.Limiter {
+	rate := perMinute / 60
 	return &pgLimiter{
 		db:        r.db,
 		prefix:    name + ":",

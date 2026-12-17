@@ -42,7 +42,7 @@ func (s *AccountService) AccountStatus(ctx context.Context, userID uuid.UUID) (m
 func (s *AccountService) Get(ctx context.Context, userID uuid.UUID) (dto.Account, error) {
 	var rows []dto.Account
 	err := s.db.WithContext(ctx).Raw(`
-		SELECT u.id, u.name, u.email, u.role, u.created_at,
+		SELECT u.id, u.name, u.email, u.role, u.created_at, u.two_factor,
 		       COALESCE(u.quota_bytes, @def) AS quota_bytes, `+usageSQL+` AS used_bytes
 		FROM users u WHERE u.id = @user`,
 		map[string]any{"user": userID, "def": s.defaultQuota}).Scan(&rows).Error

@@ -34,6 +34,8 @@ func newUser(db *gorm.DB, opts ...gen.DOOption) user {
 	_user.Role = field.NewString(tableName, "role")
 	_user.QuotaBytes = field.NewInt64(tableName, "quota_bytes")
 	_user.DisabledAt = field.NewTime(tableName, "disabled_at")
+	_user.EmailVerifiedAt = field.NewTime(tableName, "email_verified_at")
+	_user.TwoFactor = field.NewBool(tableName, "two_factor")
 	_user.CreatedAt = field.NewTime(tableName, "created_at")
 	_user.UpdatedAt = field.NewTime(tableName, "updated_at")
 
@@ -45,16 +47,18 @@ func newUser(db *gorm.DB, opts ...gen.DOOption) user {
 type user struct {
 	userDo userDo
 
-	ALL          field.Asterisk
-	ID           field.Field
-	Name         field.String
-	Email        field.String
-	PasswordHash field.String
-	Role         field.String
-	QuotaBytes   field.Int64
-	DisabledAt   field.Time
-	CreatedAt    field.Time
-	UpdatedAt    field.Time
+	ALL             field.Asterisk
+	ID              field.Field
+	Name            field.String
+	Email           field.String
+	PasswordHash    field.String
+	Role            field.String
+	QuotaBytes      field.Int64
+	DisabledAt      field.Time
+	EmailVerifiedAt field.Time
+	TwoFactor       field.Bool
+	CreatedAt       field.Time
+	UpdatedAt       field.Time
 
 	fieldMap map[string]field.Expr
 }
@@ -78,6 +82,8 @@ func (u *user) updateTableName(table string) *user {
 	u.Role = field.NewString(table, "role")
 	u.QuotaBytes = field.NewInt64(table, "quota_bytes")
 	u.DisabledAt = field.NewTime(table, "disabled_at")
+	u.EmailVerifiedAt = field.NewTime(table, "email_verified_at")
+	u.TwoFactor = field.NewBool(table, "two_factor")
 	u.CreatedAt = field.NewTime(table, "created_at")
 	u.UpdatedAt = field.NewTime(table, "updated_at")
 
@@ -104,7 +110,7 @@ func (u *user) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (u *user) fillFieldMap() {
-	u.fieldMap = make(map[string]field.Expr, 9)
+	u.fieldMap = make(map[string]field.Expr, 11)
 	u.fieldMap["id"] = u.ID
 	u.fieldMap["name"] = u.Name
 	u.fieldMap["email"] = u.Email
@@ -112,6 +118,8 @@ func (u *user) fillFieldMap() {
 	u.fieldMap["role"] = u.Role
 	u.fieldMap["quota_bytes"] = u.QuotaBytes
 	u.fieldMap["disabled_at"] = u.DisabledAt
+	u.fieldMap["email_verified_at"] = u.EmailVerifiedAt
+	u.fieldMap["two_factor"] = u.TwoFactor
 	u.fieldMap["created_at"] = u.CreatedAt
 	u.fieldMap["updated_at"] = u.UpdatedAt
 }

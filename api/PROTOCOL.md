@@ -234,14 +234,18 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 400 | `invalid_target` | Operation not allowed on this item (e.g. moving the root) |
 | 400 | `missing_device_id` | Mutation without `X-Device-ID` |
 | 400 | `content_mismatch` | Uploaded bytes don't hash to the URL's hash, or their length differs from `Content-Length`. Nothing was stored. `details: {actual_hash, actual_size}` |
-| 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry; for a download link, get a new link), `invalid_token` or `missing_token` (log in again), or `invalid_credentials` (login: wrong email or password, never says which). Has a `WWW-Authenticate: Bearer` header |
+| 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry; for a download link, get a new link), `invalid_token` or `missing_token` (log in again), `invalid_credentials` (login: wrong email or password, never says which), or for a sign-in code (§18.6), `invalid_code` (wrong code; `details.attempts_left`) or `invalid_challenge` (sign in again). Has a `WWW-Authenticate: Bearer` header |
 | 403 | `forbidden` | The caller's library role is too low (e.g. a reader attempting a write), or an `/admin` route without being an admin (§18.2) |
 | 403 | `account_disabled` | An admin disabled the account (§18.2). Any authenticated request but logout, and login and refresh. Sign out and tell the user |
 | 403 | `registration_closed` | Signing up without an invitation on a server where only admins add people (§18.4) |
+| 403 | `email_link_required` | Signing up without an invitation on a server with email: start with `POST /auth/signup` (§18.5) |
+| 403 | `email_unverified` | Signing in before the account's address is confirmed; a link to confirm it was just emailed (§18.5) |
+| 403 | `wrong_password` | A change to the caller's account that asks for their password got the wrong one (§18.6) |
 | 403 | `device_revoked` / `device_not_owned` | Bad `X-Device-ID` |
 | 403 | `quota_exceeded` | The upload would take the library, or the account it counts against, past its quota (§10.5, §18.3). `details: {scope, quota_bytes, used_bytes}`, `scope` being `library` or `owner` |
 | 404 | `not_found` | Also returned for items in libraries the caller can't access, and for unknown routes |
 | 404 | `invalid_invitation` | No invitation has this token, or it expired, was used or was withdrawn (§18.4) |
+| 404 | `invalid_link` | No emailed link has this token, or it expired or was used (§18.5) |
 | 405 | `method_not_allowed` | Known route, wrong method. Has an `Allow` header |
 | 409 | `name_conflict` | `details: {existing_type, existing_id}` |
 | 409 | `email_taken` | Registration, or an admin creating or changing an account, with an email already in use |
@@ -257,13 +261,16 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 409 | `already_member` | Sharing with an account that is already a member. `details.user_id` names it |
 | 409 | `last_admin` | The change would leave the server without an active admin (§18.2) |
 | 409 | `own_account` | An admin disabling or deleting their own account (§18.2) |
+| 409 | `email_disabled` | The request needs email, which this server doesn't send (§18.5) |
+| 409 | `two_factor_required` | Turning sign-in codes off where the server asks every account for them (§18.6) |
 | 410 | `cursor_expired` | Events after the cursor were pruned |
 | 411 | `length_required` | Upload without a `Content-Length` |
 | 412 | `precondition_failed` | `If-Match` mismatch; `details.current` = current resource |
 | 413 | `payload_too_large` | Body exceeds the limit: 1 MiB for JSON, `max_file_size` for uploads. `details.limit_bytes` |
 | 416 | `range_not_satisfiable` | No requested byte range overlaps the content. Has `Content-Range: bytes */<size>` |
-| 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP, and refresh separately (§8); adding library members per user (§16.2) |
+| 429 | `rate_limited` | Has a `Retry-After` header (seconds). Login and registration are limited per client IP, and refresh separately (§8); adding library members per user (§16.2); sign-in codes per account, with `details.scope` = `email` (§18.6) |
 | 500 | `internal_error` | Server bug or outage; safe to retry idempotent requests (§6) |
+| 503 | `unavailable` | The server couldn't send an email the request needed; nothing changed. Retry later (§18.5) |
 
 ## 8. Limits (defaults, exposed at `GET /meta/protocol`)
 
@@ -286,11 +293,16 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | Account quota | Unlimited (`USER_QUOTA`), unless an admin sets another for the account (§18.3) |
 | Uploaded content no version uses | Collected after 24 hours (`BLOB_GC_GRACE`) |
 | Upload or download making no progress | Cut off after 60 seconds |
-| Login, register and invitation lookups per client IP | burst of 10, then 10 per minute (§11.3), shared by all server instances (§14.3) |
+| Login, register, sign-in codes, invitation lookups and emailed links per client IP | burst of 10, then 10 per minute (§11.3), shared by all server instances (§14.3) |
+| Emails anyone can have sent to an address (sign-up links) | 3, then one every 10 minutes; past it, nothing is sent and the answer is the same (§18.5) |
+| Emails sent to an account once its password is right (sign-in codes, links to confirm an address) | 10, then one a minute (§18.6) |
 | Refreshes per client IP | burst of 60, then 60 per minute: separate from login's, since browsers refresh on every page load |
 | Download links | Valid for 10 minutes (`DOWNLOAD_LINK_TTL`) |
 | Signing up (`open_registration`) | Only with an invitation (`OPEN_REGISTRATION=false`, §18.4) |
 | Invitation links | Valid for 7 days (`INVITATION_TTL`) |
+| Sign-up links and links that confirm an address | Valid for 24 hours |
+| Sign-in codes | 6 digits, valid for 10 minutes, 5 tries (§18.6) |
+| Email (`email`) | Off (`SMTP_HOST`, §18.5); sign-in codes for everyone (`two_factor_required`) off (`REQUIRE_TWO_FACTOR`) |
 
 ## 9. Compatibility
 
@@ -564,15 +576,15 @@ Access tokens are stateless, so every authenticated request also checks that its
 
 ### 18.1 The caller's account
 
-`GET /account` returns the caller's `id`, `name`, `email`, `role`, `created_at`, and their storage: `quota_bytes` (`0` = unlimited) and `used_bytes` (§18.3). A client MAY show admin screens to an account whose `role` is `admin`.
+`GET /account` returns the caller's `id`, `name`, `email`, `role`, `created_at`, whether they asked for sign-in codes (`two_factor`, §18.6), and their storage: `quota_bytes` (`0` = unlimited) and `used_bytes` (§18.3). A client MAY show admin screens to an account whose `role` is `admin`.
 
 ### 18.2 Administration
 
 Everything under `/admin` is for admins; anyone else gets `403 forbidden`.
 
-- `GET /admin/users` lists accounts by email, with `q` (matched case-insensitively against name and email), `limit` (1–200, default 50) and `offset`. The response's `total` counts every match. Each account carries its `role`, its own `quota_bytes` (`null` for the server's), the `effective_quota_bytes` that applies, `used_bytes`, `library_count` (libraries it is a member of), `disabled` and `disabled_at`.
+- `GET /admin/users` lists accounts by email, with `q` (matched case-insensitively against name and email), `limit` (1–200, default 50) and `offset`. The response's `total` counts every match. Each account carries its `role`, its own `quota_bytes` (`null` for the server's), the `effective_quota_bytes` that applies, `used_bytes`, `library_count` (libraries it is a member of), `disabled` and `disabled_at`, and for email (§18.5, §18.6) `email_verified`, `pending_email` and `two_factor`.
 - `POST /admin/users` with `{email, password, name, role?, quota_bytes?}` creates an account and its first library, as registering does. Inviting (§18.4) is usually better: the person chooses their own password.
-- `PATCH /admin/users/{id}` changes any of `name`, `email`, `password`, `role`, `disabled` and `quota_bytes`; fields left out stay as they are, and `quota_bytes: null` returns the account to the server's quota.
+- `PATCH /admin/users/{id}` changes any of `name`, `email`, `password`, `role`, `disabled`, `quota_bytes` and `two_factor`; fields left out stay as they are, and `quota_bytes: null` returns the account to the server's quota. Where the server has email, a new `email` takes effect once confirmed (§18.5).
 - Disabling an account ends its sessions: its refresh tokens are deleted, its requests are refused (above), its download links (§10.3) and watch streams (§4.4) stop working, and signing in answers `403 account_disabled` once the password is right. Its libraries, files and memberships stay, and other members keep using shared libraries. Enabling it again lets it sign in.
 - Setting an account's password also ends its sessions, so it signs in again everywhere with the new password.
 - `DELETE /admin/users/{id}` deletes the account, with its devices, stars and sessions. A library it was the only member of is deleted with it. A library it was the only owner of passes to the remaining member with the highest role, the earliest to join among equals, who becomes an owner. The response counts both: `{deleted_libraries, transferred_libraries}`.
@@ -602,7 +614,7 @@ An admin invites someone by email:
 - `GET /admin/invitations` lists invitations not yet accepted, newest first, with `q` (matched against the email), `limit`, `offset` and `total` as in §18.2. Each has its `id`, `email`, `role`, `quota_bytes`, `invited_by` (`null` when made with `gosync-admin`, or once that admin's account is deleted), `created_at` and `expires_at`. Expired ones stay listed until withdrawn or replaced.
 - `DELETE /admin/invitations/{id}` withdraws one; its link stops working.
 
-Invitations work for `INVITATION_TTL` (default 7 days). The server sends no email: the admin passes the link on.
+Invitations work for `INVITATION_TTL` (default 7 days). Where the server has no email, the admin passes the link on; where it has, the invitation is also emailed (§18.5).
 
 The person with the link:
 
@@ -611,3 +623,34 @@ The person with the link:
 - An unknown, expired, used or withdrawn token answers `404 invalid_invitation`, to both.
 
 Both share the per-address limit on signing in (§8). Invitations work the same with `OPEN_REGISTRATION=true`, for giving someone a role or quota from the start.
+
+### 18.5 Email
+
+A server with an SMTP server (`SMTP_HOST`) sends email, and says so as `email` in `GET /meta/protocol`. Links in emails open the web UI at `PUBLIC_URL`. Without email, everything in this section is off, and accounts sign up and sign in as §18.4 says.
+
+**Invitations.** `POST /admin/invitations` also emails the invitation, and answers `emailed: true`. If sending fails, the invitation is still made, with `emailed: false`, for the admin to pass the link on. `gosync-admin invite` emails it too.
+
+**Signing up.** Where anyone may sign up (`open_registration`), signing up starts with the address, which proves it's the person's:
+
+- `POST /auth/signup` with `{email}` answers `202`, and emails the address a link to `/#/invite/{token}`, valid for 24 hours. It is an invitation the person asked for: listed for admins with `self_signup: true`, looked up and accepted as in §18.4, making an account with role `user` and the server's quota. If an admin had already invited the address, that invitation keeps its role, quota and inviter, and gets the new token, so the emailed link works and the admin's stops; asking again also replaces the link.
+- An address that already has an account is emailed that it has one instead. The answer is `202` either way, and also when the address has had too many of these emails lately (§8), when nothing is sent, so the answer never reveals who has an account.
+- `POST /auth/register` without an invitation answers `403 email_link_required`. With sign-up closed, `POST /auth/signup` answers `403 registration_closed`; on a server without email, `409 email_disabled`.
+
+**Confirmed addresses.** An account must have confirmed its address to sign in. Accounts made from an invitation (emailed or not) or by an admin count as confirmed, and so did every account when this was added. An account that signed up while the server had no email isn't, and confirms it the first time it signs in once the server has:
+
+- Signing in with the right password answers `403 email_unverified`, and emails a link to `/#/verify/{token}`, valid for 24 hours. Signing in again sends a new one, which replaces it; past the per-account email limit (§8), nothing is sent and the last link still works.
+- `POST /auth/verify-email` with `{token}` confirms the address and answers `{email}`; the account then signs in as usual. It doesn't sign in itself, so the link is no credential. A used, replaced or expired link answers `404 invalid_link`.
+
+Where the server has email, an admin's change of an account's `email` (§18.2) takes effect only once the new address is confirmed: it is emailed a link, the account keeps signing in with the old one meanwhile, and admins see the new one as `pending_email`. Opening the link makes it the account's address (`409 email_taken` if another account took it meanwhile) and ends the account's other links. Without email, the change is immediate, the admin vouching for it. Admins see whether an address is confirmed as `email_verified`.
+
+When an email the request needs can't be sent, the answer is `503 unavailable` and nothing changed.
+
+### 18.6 Sign-in codes
+
+An account can ask for a code at every sign-in, emailed to its address: a second factor beside the password. `REQUIRE_TWO_FACTOR=true` asks every account for one, reported as `two_factor_required` in `GET /meta/protocol`.
+
+- `PATCH /account` with `{two_factor, password}` turns the caller's codes on or off. A wrong password answers `403 wrong_password`; it is limited like signing in (§8). Turning them on needs email (`409 email_disabled`); turning them off where every account needs them answers `409 two_factor_required`. `GET /account` reports the account's own choice as `two_factor`.
+- Where an account needs a code, `POST /auth/login` with the right password answers `202 {challenge, expires_in}` instead of tokens, and emails a 6-digit code. Past the per-account email limit (§8), the answer is `429 rate_limited` with `details.scope` = `email`.
+- `POST /auth/login/code` with `{challenge, code}` (and `refresh_in_cookie`, as for login) answers the tokens. A wrong code answers `401 unauthorized` with `details.reason` = `invalid_code` and `details.attempts_left`. After 5 wrong codes, after 10 minutes, or once used, the challenge answers `invalid_challenge`: sign in again. A disabled account gets `403 account_disabled` here too.
+- The code is for signing in only: refreshing (§11.1) needs none, so a signed-in device stays signed in. Only the code's hash is stored, keyed with the challenge, which only the client has.
+- An admin can turn an account's codes off (`PATCH /admin/users/{id}` with `two_factor: false`), for someone who lost access to their email. A server whose email is turned off asks no account for codes: they sign in with the password alone, and the server logs a warning at start.

@@ -17,10 +17,29 @@ import (
 // §18.1).
 type AccountController struct {
 	accounts *service.AccountService
+	auth     *service.AuthService
 }
 
-func NewAccountController(accounts *service.AccountService) *AccountController {
-	return &AccountController{accounts: accounts}
+func NewAccountController(accounts *service.AccountService, auth *service.AuthService) *AccountController {
+	return &AccountController{accounts: accounts, auth: auth}
+}
+
+// Update handles PATCH /account: turning sign-in codes on or off, with
+// the password (PROTOCOL.md §18.6).
+func (c *AccountController) Update(w http.ResponseWriter, r *http.Request) error {
+	var req payload.UpdateAccountRequest
+	if err := httputil.DecodeAndValidate(r, &req); err != nil {
+		return err
+	}
+	user := middleware.MustUserID(r)
+	if err := c.auth.SetTwoFactor(r.Context(), user, *req.TwoFactor, req.Password); err != nil {
+		return err
+	}
+	a, err := c.accounts.Get(r.Context(), user)
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, payload.FromAccount(a))
 }
 
 // Get handles GET /account.
@@ -121,7 +140,7 @@ func (c *AdminController) UpdateUser(w http.ResponseWriter, r *http.Request) err
 			WithDetail("field", "quota_bytes").WithDetail("rule", "min")
 	}
 	patch := dto.UserPatch{
-		Name: req.Name, Email: req.Email, Password: req.Password, Disabled: req.Disabled,
+		Name: req.Name, Email: req.Email, Password: req.Password, Disabled: req.Disabled, TwoFactor: req.TwoFactor,
 		SetQuota: req.QuotaBytes.Set, QuotaBytes: req.QuotaBytes.Value,
 	}
 	if req.Role != nil {
@@ -222,7 +241,7 @@ func (c *AdminController) CreateInvitation(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 	return httputil.WriteJSON(w, http.StatusCreated, payload.CreateInvitationResponse{
-		Invitation: payload.FromInvitation(link.Invitation), Token: link.Token,
+		Invitation: payload.FromInvitation(link.Invitation), Token: link.Token, Emailed: link.Emailed,
 	})
 }
 

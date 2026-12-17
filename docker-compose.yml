@@ -11,6 +11,13 @@ name: gosync
 # S3-compatible store or run the bundled single-node Garage:
 #
 #   docker compose --profile garage up -d --build --wait
+#
+# Email goes to the SMTP server in SMTP_*. To try it without one, catch it
+# in Mailpit (SMTP_HOST=mailpit, SMTP_PORT=1025, SMTP_TLS=none, and an
+# SMTP_FROM such as "gosync <noreply@localhost>") and read it at
+# http://localhost:8025:
+#
+#   docker compose --profile mail up -d --build --wait
 
 x-app-env: &app-env
   APP_ENV: ${APP_ENV:-development}
@@ -39,6 +46,15 @@ x-app-env: &app-env
   USER_QUOTA: ${USER_QUOTA:-0}
   OPEN_REGISTRATION: ${OPEN_REGISTRATION:-false}
   INVITATION_TTL: ${INVITATION_TTL:-168h}
+  # Email (PROTOCOL.md §18.5–18.6); off while SMTP_HOST is empty.
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_TLS: ${SMTP_TLS:-starttls}
+  SMTP_USERNAME: ${SMTP_USERNAME:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-}
+  PUBLIC_URL: ${PUBLIC_URL:-}
+  REQUIRE_TWO_FACTOR: ${REQUIRE_TWO_FACTOR:-false}
   BLOB_GC_GRACE: ${BLOB_GC_GRACE:-24h}
   BLOB_GC_INTERVAL: ${BLOB_GC_INTERVAL:-1h}
   # Versions and chunking (PROTOCOL.md §13).
@@ -145,6 +161,16 @@ services:
       garage:
         condition: service_started
     restart: "no"
+
+  # Catches the server's email, with --profile mail, so you can try sign-up
+  # links and sign-in codes without an SMTP server: nothing is delivered.
+  # Its SMTP port stays inside the compose network.
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    profiles: [mail]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8025}:8025"
 
 volumes:
   postgres_data:

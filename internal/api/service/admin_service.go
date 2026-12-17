@@ -40,7 +40,11 @@ func likePattern(q string) string {
 // ── accounts ──
 
 var adminUserQuery = `
-SELECT u.id, u.name, u.email, u.role, u.quota_bytes, u.disabled_at, u.created_at,
+SELECT u.id, u.name, u.email, u.role, u.quota_bytes, u.disabled_at, u.created_at, u.two_factor,
+       u.email_verified_at IS NOT NULL AS email_verified,
+       (SELECT ec.email FROM email_confirmations ec
+        WHERE ec.user_id = u.id AND ec.email <> u.email AND ec.expires_at > now()
+        ORDER BY ec.created_at DESC LIMIT 1) AS pending_email,
        COALESCE(u.quota_bytes, @def) AS effective_quota_bytes, ` + usageSQL + ` AS used_bytes,
        (SELECT count(*) FROM library_members lm WHERE lm.user_id = u.id) AS library_count
 FROM users u`
@@ -106,7 +110,7 @@ func (s *AdminService) CreateUser(ctx context.Context, in dto.NewUser) (dto.Admi
 	if in.Role == "" {
 		in.Role = models.UserRoleUser
 	}
-	reg, err := s.auth.createAccount(ctx, in.RegisterInput, in.Role, in.QuotaBytes)
+	reg, err := s.auth.createAccount(ctx, in.RegisterInput, in.Role, in.QuotaBytes, true)
 	if err != nil {
 		return dto.AdminUser{}, err
 	}
@@ -140,7 +144,9 @@ func keepsAnAdmin(tx *gorm.DB, target uuid.UUID) error {
 // UpdateUser changes an account. actor is the admin making the change,
 // who can't disable their own account; no change may leave the server
 // without an active admin. Disabling an account or setting its password
-// ends its sessions.
+// ends its sessions. Where the server has email, a new address takes the
+// old one's place only once a link emailed to it is opened (PROTOCOL.md
+// §18.5); without, at once.
 func (s *AdminService) UpdateUser(ctx context.Context, actor, id uuid.UUID, p dto.UserPatch) (dto.AdminUser, error) {
 	if p.Disabled != nil && *p.Disabled && actor == id {
 		return dto.AdminUser{}, apperror.OwnAccount()
@@ -154,8 +160,12 @@ func (s *AdminService) UpdateUser(ctx context.Context, actor, id uuid.UUID, p dt
 		}
 		updates["name"] = name
 	}
-	if p.Email != nil {
-		updates["email"] = normalizeEmail(*p.Email)
+	email := s.auth.Email()
+	if p.TwoFactor != nil {
+		if *p.TwoFactor && !email.Enabled() {
+			return dto.AdminUser{}, apperror.EmailDisabled()
+		}
+		updates["two_factor"] = *p.TwoFactor
 	}
 	if p.Password != nil {
 		hash, err := s.auth.hashPassword(*p.Password)
@@ -187,6 +197,11 @@ func (s *AdminService) UpdateUser(ctx context.Context, actor, id uuid.UUID, p dt
 		}
 		if len(current) == 0 {
 			return apperror.NotFound("user not found")
+		}
+		if p.Email != nil {
+			if err := s.changeEmail(ctx, tx, current[0], normalizeEmail(*p.Email), updates); err != nil {
+				return err
+			}
 		}
 		if p.Disabled != nil {
 			switch {
@@ -222,6 +237,34 @@ func (s *AdminService) UpdateUser(ctx context.Context, actor, id uuid.UUID, p dt
 		return dto.AdminUser{}, wrapInternal(err, "failed to update user")
 	}
 	return out, nil
+}
+
+// changeEmail gives the account a new address: at once on a server
+// without email, an admin vouching for it; with email, once a link
+// emailed to it is opened. Sending in the transaction means a failure
+// changes nothing.
+func (s *AdminService) changeEmail(ctx context.Context, tx *gorm.DB, current models.User, to string, updates map[string]any) error {
+	if to == current.Email {
+		return nil
+	}
+	mailer := s.auth.Email()
+	if !mailer.Enabled() {
+		updates["email"] = to
+		updates["email_verified_at"] = s.now()
+		return nil
+	}
+	var taken bool
+	if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM users WHERE email = ?)`, to).Scan(&taken).Error; err != nil {
+		return err
+	}
+	if taken {
+		return apperror.EmailTaken()
+	}
+	token, err := upsertConfirmation(tx, current.ID, to, s.now())
+	if err != nil {
+		return err
+	}
+	return mailer.sendConfirm(ctx, to, token, true)
 }
 
 // DeleteUser deletes an account. Its libraries with no other member are

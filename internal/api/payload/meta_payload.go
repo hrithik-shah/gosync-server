@@ -21,4 +21,9 @@ type ProtocolInfo struct {
 	// OpenRegistration: anyone may sign up; otherwise only with an
 	// invitation (PROTOCOL.md §18.4).
 	OpenRegistration bool `json:"open_registration"`
+	// Email: the server sends email, so signing up starts with an emailed
+	// link and sign-in codes can be used (§18.5, §18.6).
+	Email bool `json:"email"`
+	// TwoFactorRequired: every sign-in needs an emailed code.
+	TwoFactorRequired bool `json:"two_factor_required"`
 }

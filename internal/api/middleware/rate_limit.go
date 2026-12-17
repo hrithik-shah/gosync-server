@@ -16,9 +16,9 @@ type Limiter interface {
 }
 
 // Limits makes named limiters, each allowing burst requests per key,
-// refilled at perMinute requests a minute.
+// refilled at perMinute requests a minute (a fraction for slower rates).
 type Limits interface {
-	Limiter(name string, burst, perMinute int) Limiter
+	Limiter(name string, burst int, perMinute float64) Limiter
 }
 
 // RateLimitByIP limits requests per client IP with l. Over the limit it
@@ -72,8 +72,8 @@ func MemoryLimits() Limits { return memoryLimits{} }
 
 type memoryLimits struct{}
 
-func (memoryLimits) Limiter(_ string, burst, perMinute int) Limiter {
-	return newLimiter(float64(burst), float64(perMinute)/60, time.Now)
+func (memoryLimits) Limiter(_ string, burst int, perMinute float64) Limiter {
+	return newLimiter(float64(burst), perMinute/60, time.Now)
 }
 
 func (l *limiter) Allow(_ context.Context, key string) (bool, time.Duration, error) {

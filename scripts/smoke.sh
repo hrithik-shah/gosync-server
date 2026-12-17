@@ -5,7 +5,8 @@
 # version, sync plan, events, tree), and the browser features: cookie
 # sessions and download links, chunked versions, push tokens, folder sizes,
 # shared libraries, accounts and, given an admin, administration and
-# invitations.
+# invitations; on a server with email, signing up by email and sign-in
+# codes.
 #
 #   scripts/smoke.sh [base-url]     (default: http://localhost:${APP_PORT:-8080})
 #
@@ -13,6 +14,12 @@
 # with gosync-admin invite -admin). With them, it also checks the admin API.
 # A server whose sign-up is by invitation (the default) needs them: the
 # test's accounts are invited.
+#
+# On a server with email, it reads what the server sent from Mailpit
+# (SMOKE_MAILPIT_URL, e.g. http://localhost:8025, with docker compose
+# --profile mail) or from the server's MAIL_DIR (SMOKE_MAIL_DIR). Without
+# either it skips what needs the mail, and can't sign in where every
+# sign-in needs a code. Its addresses are @example.com, which takes no mail.
 #
 # Needs curl and jq.
 set -euo pipefail
@@ -22,50 +29,135 @@ API="$BASE/api/v1"
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
 BODY_FILE="$WORK/body"
+HEADER_FILE="$WORK/headers"
 
 if command -v sha256sum > /dev/null; then sha() { sha256sum "$1" | cut -d' ' -f1; }
 else sha() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+# send CURL_ARGS... -> prints the status, with the body in BODY_FILE and
+# the headers in HEADER_FILE. Over a rate limit (signing in is limited per
+# address, PROTOCOL.md §8), it waits as long as Retry-After says and tries
+# again, unless retry=0.
+send() {
+  local got wait tries=0
+  while :; do
+    got=$(curl -sS -D "$HEADER_FILE" -o "$BODY_FILE" -w '%{http_code}' "$@") || return 1
+    if [[ $got == 429 && ${retry:-1} != 0 ]] && (( tries++ < 3 )); then
+      wait=$(sed -n 's/^[Rr]etry-[Aa]fter: *\([0-9]*\).*/\1/p' "$HEADER_FILE" | head -n 1)
+      sleep "${wait:-5}"
+      continue
+    fi
+    echo "$got"
+    return 0
+  done
+}
+
 # call METHOD PATH EXPECTED_STATUS [JSON_BODY] [TOKEN] -> prints the body
 call() {
   local method=$1 path=$2 want=$3 body=${4:-} token=${5:-}
-  local args=(-sS -o "$BODY_FILE" -w '%{http_code}' -X "$method" "$API$path" -H 'Content-Type: application/json')
+  local args=(-X "$method" "$API$path" -H 'Content-Type: application/json')
   if [[ -n $body ]]; then args+=(--data "$body"); fi
   if [[ -n $token ]]; then args+=(-H "Authorization: Bearer $token"); fi
   if [[ -n ${DEVICE:-} ]]; then args+=(-H "X-Device-ID: $DEVICE"); fi
-  local got
-  got=$(curl "${args[@]}") || fail "$method $path: request failed"
+  local got retry=1
+  if [[ $want == 429 ]]; then retry=0; fi
+  got=$(retry=$retry send "${args[@]}") || fail "$method $path: request failed"
   [[ $got == "$want" ]] || fail "$method $path: status $got, want $want: $(cat "$BODY_FILE")"
   cat "$BODY_FILE"
+}
+
+have_mail() { [[ -n ${SMOKE_MAIL_DIR:-} || -n ${SMOKE_MAILPIT_URL:-} ]]; }
+
+# mail_to ADDRESS -> prints the newest email to ADDRESS: its subject, a
+# blank line, and its text.
+mail_to() {
+  local to=$1 file id
+  if [[ -n ${SMOKE_MAIL_DIR:-} ]]; then
+    file=$(grep -lxF "To: $to" "$SMOKE_MAIL_DIR"/*.txt 2>/dev/null | sort | tail -n 1) || true
+    [[ -n $file ]] || fail "no email to $to in $SMOKE_MAIL_DIR"
+    sed -n 's/^Subject: //p' "$file" | head -n 1
+    echo
+    sed '1,/^$/d' "$file"
+  elif [[ -n ${SMOKE_MAILPIT_URL:-} ]]; then
+    id=$(curl -fsS --get --data-urlencode "query=to:$to" --data limit=1 "$SMOKE_MAILPIT_URL/api/v1/search" |
+      jq -r '.messages[0].ID // empty') || fail "searching Mailpit at $SMOKE_MAILPIT_URL"
+    [[ -n $id ]] || fail "no email to $to in Mailpit"
+    curl -fsS "$SMOKE_MAILPIT_URL/api/v1/message/$id" | jq -r '.Subject, "", .Text' | tr -d '\r'
+  else
+    fail "reading the server's email needs SMOKE_MAILPIT_URL or SMOKE_MAIL_DIR"
+  fi
+}
+
+# mailed_code ADDRESS -> the sign-in code in the newest email to ADDRESS.
+mailed_code() {
+  local subject
+  # Read it all before taking the first line, so mail_to isn't cut off mid-write.
+  subject=$(mail_to "$1") || exit 1
+  subject=${subject%%$'\n'*}
+  grep -o '[0-9]\{6\}$' <<<"$subject" || fail "no sign-in code in the email to $1: $subject"
+}
+
+# sign_in EMAIL [PASSWORD] -> prints the tokens. Where the account needs
+# one, it answers with the code emailed to it (PROTOCOL.md §18.6).
+sign_in() {
+  local got
+  got=$(send -X POST "$API/auth/login" -H 'Content-Type: application/json' \
+    --data "$(jq -nc --arg e "$1" --arg p "${2:-$password}" '{email: $e, password: $p}')") || fail "login: request failed"
+  case $got in
+    200) cat "$BODY_FILE" ;;
+    202)
+      local challenge code
+      challenge=$(jq -r .challenge "$BODY_FILE")
+      code=$(mailed_code "$1") || exit 1
+      call POST /auth/login/code 200 "$(jq -nc --arg c "$challenge" --arg k "$code" '{challenge: $c, code: $k}')" ;;
+    *) fail "login as $1: status $got: $(cat "$BODY_FILE")" ;;
+  esac
 }
 
 curl -fsS "$BASE/health" > /dev/null || fail "/health"
 curl -fsS "$BASE/ready" > /dev/null || fail "/ready (database unreachable?)"
 
 password="smoke-test-password"
-open=$(jq -r .open_registration <<<"$(call GET /meta/protocol 200)")
+meta=$(call GET /meta/protocol 200)
+open=$(jq -r .open_registration <<<"$meta")
+email_on=$(jq -r '.email // false' <<<"$meta")
+codes_required=$(jq -r '.two_factor_required // false' <<<"$meta")
+if [[ $codes_required == true ]] && ! have_mail; then
+  fail "every sign-in needs an emailed code on this server: set SMOKE_MAILPIT_URL or SMOKE_MAIL_DIR to read them"
+fi
 admin=
 if [[ -n ${SMOKE_ADMIN_EMAIL:-} && -n ${SMOKE_ADMIN_PASSWORD:-} ]]; then
-  admin=$(jq -r .access_token <<<"$(call POST /auth/login 200 "$(jq -nc --arg e "$SMOKE_ADMIN_EMAIL" --arg p "$SMOKE_ADMIN_PASSWORD" '{email: $e, password: $p}')")")
+  admin=$(jq -r .access_token <<<"$(sign_in "$SMOKE_ADMIN_EMAIL" "$SMOKE_ADMIN_PASSWORD")")
   [[ $(jq -r .role <<<"$(call GET /account 200 "" "$admin")") == admin ]] || fail "$SMOKE_ADMIN_EMAIL isn't an admin"
 fi
+walk_in="{\"email\":\"walk-in@example.com\",\"password\":\"$password\",\"name\":\"Walk-in\"}"
 if [[ $open != true ]]; then
   [[ -n $admin ]] || fail "signing up needs an invitation on this server: set SMOKE_ADMIN_EMAIL and SMOKE_ADMIN_PASSWORD to an admin's (make one with gosync-admin invite -admin)"
   # (PROTOCOL.md §18.4)
-  call POST /auth/register 403 "{\"email\":\"walk-in@example.com\",\"password\":\"$password\",\"name\":\"Walk-in\"}" > /dev/null
+  [[ $(jq -r .code <<<"$(call POST /auth/register 403 "$walk_in")") == registration_closed ]] || fail "walk-in sign-up wasn't refused"
+elif [[ $email_on == true ]]; then
+  [[ -n $admin ]] || have_mail || fail "signing up here is from an emailed link: set SMOKE_ADMIN_EMAIL and SMOKE_ADMIN_PASSWORD, or SMOKE_MAILPIT_URL or SMOKE_MAIL_DIR"
+  # (§18.5)
+  [[ $(jq -r .code <<<"$(call POST /auth/register 403 "$walk_in")") == email_link_required ]] || fail "sign-up without the emailed link wasn't refused"
 fi
 
-# new_account EMAIL NAME: signs up, invited by the admin unless sign-up is
-# open; prints the registration.
+# new_account EMAIL NAME: signs up, from an invitation unless sign-up is
+# open and without email: the admin's, or one emailed to the address;
+# prints the registration.
 new_account() {
-  local body
+  local body token
   body=$(jq -nc --arg e "$1" --arg p "$password" --arg n "$2" '{email: $e, password: $p, name: $n}')
-  if [[ $open != true ]]; then
-    local inv
-    inv=$(call POST /admin/invitations 201 "$(jq -nc --arg e "$1" '{email: $e}')" "$admin")
-    body=$(jq -c --arg i "$(jq -r .token <<<"$inv")" '. + {invitation: $i}' <<<"$body")
+  if [[ $open != true || $email_on == true ]]; then
+    if [[ -n $admin ]]; then
+      token=$(jq -r .token <<<"$(call POST /admin/invitations 201 "$(jq -nc --arg e "$1" '{email: $e}')" "$admin")")
+    else
+      call POST /auth/signup 202 "$(jq -nc --arg e "$1" '{email: $e}')" > /dev/null
+      token=$(mail_to "$1" | sed -n 's|.*/#/invite/\([A-Za-z0-9_-]*\).*|\1|p' | tail -n 1) || exit 1
+      [[ -n $token ]] || fail "no sign-up link in the email to $1"
+    fi
+    body=$(jq -c --arg i "$token" '. + {invitation: $i}' <<<"$body")
   fi
   call POST /auth/register 201 "$body"
 }
@@ -74,7 +166,7 @@ email="smoke-$(date +%s)-$RANDOM@example.com"
 reg=$(new_account "$email" "Smoke Test")
 library_id=$(jq -r .default_library_id <<<"$reg")
 
-tokens=$(call POST /auth/login 200 "{\"email\":\"$email\",\"password\":\"$password\"}")
+tokens=$(sign_in "$email")
 access=$(jq -r .access_token <<<"$tokens")
 
 device_id=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)
@@ -186,10 +278,16 @@ plan=$(call POST "$lib/sync/plan" 200 "{\"cursor_seq\":4,\"root_hash\":\"$root_h
 
 # ── Phase 3: browser sessions and download links ──
 # A browser session: the refresh token travels only in the cookie.
-headers="$WORK/headers"
+headers=$HEADER_FILE
 cookie_of() { sed -n 's/^[Ss]et-[Cc]ookie: gosync_refresh=\([^;]*\);.*/\1/p' "$headers" | tr -d '\r'; }
-code=$(curl -sS -D "$headers" -o "$BODY_FILE" -w '%{http_code}' -X POST "$API/auth/login" -H 'Content-Type: application/json' \
+code=$(send -X POST "$API/auth/login" -H 'Content-Type: application/json' \
   --data "{\"email\":\"$email\",\"password\":\"$password\",\"refresh_in_cookie\":true}")
+if [[ $code == 202 ]]; then # every sign-in needs a code here; the cookie comes with the code
+  challenge=$(jq -r .challenge "$BODY_FILE")
+  sign_code=$(mailed_code "$email") || exit 1
+  code=$(send -X POST "$API/auth/login/code" -H 'Content-Type: application/json' \
+    --data "$(jq -nc --arg c "$challenge" --arg k "$sign_code" '{challenge: $c, code: $k, refresh_in_cookie: true}')")
+fi
 [[ $code == 200 ]] || fail "cookie login: status $code: $(cat "$BODY_FILE")"
 [[ $(jq -r '.refresh_token // "absent"' "$BODY_FILE") == absent ]] || fail "cookie login returned a refresh token in the body"
 grep -qi '^set-cookie: gosync_refresh=.*HttpOnly' "$headers" || fail "session cookie isn't HttpOnly: $(cat "$headers")"
@@ -290,7 +388,7 @@ info=$(call GET "$lib" 200 "" "$access")
 # Share a new library with a second account as a reader (§16).
 email2="smoke2-$(date +%s)-$RANDOM@example.com"
 DEVICE= new_account "$email2" "Smoke Reader" > /dev/null
-access2=$(jq -r .access_token <<<"$(call POST /auth/login 200 "{\"email\":\"$email2\",\"password\":\"$password\"}")")
+access2=$(jq -r .access_token <<<"$(sign_in "$email2")")
 shared=$(DEVICE= call POST /libraries 201 '{"name":"Smoke shared"}' "$access")
 shared_id=$(jq -r .id <<<"$shared")
 shared_root=$(jq -r .root_directory_id <<<"$shared")
@@ -348,7 +446,48 @@ if [[ -n $admin ]]; then
   [[ $(jq .total <<<"$listed") == 1 && $(jq -r .invitations[0].role <<<"$listed") == user ]] || fail "invitations: $listed"
   DEVICE= call DELETE "/admin/invitations/$(jq -r .invitation.id <<<"$second")" 204 "" "$admin" > /dev/null
   call POST /auth/invitation 404 "{\"invitation\":\"$(jq -r .token <<<"$second")\"}" > /dev/null
+  if [[ $email_on == true ]] && have_mail; then
+    # Emailed, with the same link (§18.5).
+    [[ $(jq .emailed <<<"$second") == true ]] || fail "invitation not emailed: $second"
+    invitation_mail=$(mail_to "$email3") || exit 1
+    grep -qF "/#/invite/$(jq -r .token <<<"$second")" <<<"$invitation_mail" || fail "the emailed invitation has another link"
+  fi
   echo "admin checks passed"
+fi
+
+# ── Email (PROTOCOL.md §18.5–18.6) ──
+if [[ $email_on != true ]]; then
+  [[ $(jq -r .code <<<"$(call POST /auth/signup 409 '{"email":"walk-in@example.com"}')") == email_disabled ]] \
+    || fail "sign-up by email on a server without email"
+elif [[ $open != true ]]; then
+  call POST /auth/signup 403 '{"email":"walk-in@example.com"}' > /dev/null
+elif ! have_mail; then
+  call POST /auth/signup 202 "{\"email\":\"smoke-walk-in-$RANDOM@example.com\"}" > /dev/null
+  echo "email checks skipped: set SMOKE_MAILPIT_URL or SMOKE_MAIL_DIR to read the server's email"
+fi
+if [[ $email_on == true ]] && have_mail; then
+  email4="smoke4-$(date +%s)-$RANDOM@example.com"
+  DEVICE= new_account "$email4" "Smoke Mail" > /dev/null
+  access4=$(jq -r .access_token <<<"$(sign_in "$email4")")
+  # Sign-in codes: on with the password, then needed to sign in.
+  DEVICE= call PATCH /account 403 '{"two_factor":true,"password":"not the password"}' "$access4" > /dev/null
+  [[ $(jq .two_factor <<<"$(DEVICE= call PATCH /account 200 "{\"two_factor\":true,\"password\":\"$password\"}" "$access4")") == true ]] \
+    || fail "turning sign-in codes on"
+  challenge=$(jq -r .challenge <<<"$(call POST /auth/login 202 "{\"email\":\"$email4\",\"password\":\"$password\"}")")
+  sign_code=$(mailed_code "$email4") || exit 1
+  wrong=$([[ $sign_code == 000000 ]] && echo 111111 || echo 000000)
+  [[ $(jq -r .details.reason <<<"$(call POST /auth/login/code 401 "{\"challenge\":\"$challenge\",\"code\":\"$wrong\"}")") == invalid_code ]] \
+    || fail "a wrong sign-in code"
+  call POST /auth/login/code 200 "{\"challenge\":\"$challenge\",\"code\":\"$sign_code\"}" > /dev/null
+  call POST /auth/login/code 401 "{\"challenge\":\"$challenge\",\"code\":\"$sign_code\"}" > /dev/null
+  if [[ $codes_required == true ]]; then
+    DEVICE= call PATCH /account 409 "{\"two_factor\":false,\"password\":\"$password\"}" "$access4" > /dev/null
+  else
+    DEVICE= call PATCH /account 200 "{\"two_factor\":false,\"password\":\"$password\"}" "$access4" > /dev/null
+    call POST /auth/login 200 "{\"email\":\"$email4\",\"password\":\"$password\"}" > /dev/null
+  fi
+  call POST /auth/verify-email 404 '{"token":"no-such-link"}' > /dev/null
+  echo "email checks passed"
 fi
 
 echo "smoke test passed against $BASE"

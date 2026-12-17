@@ -39,6 +39,11 @@ type AuthConfig struct {
 	// OpenRegistration lets anyone sign up; otherwise signing up needs an
 	// invitation (PROTOCOL.md §18.4).
 	OpenRegistration bool
+	// Email sends the server's emails; nil if it has none (§18.5).
+	Email *Email
+	// RequireTwoFactor asks every account for an emailed code at sign-in
+	// (§18.6). It needs Email.
+	RequireTwoFactor bool
 }
 
 type AuthService struct {
@@ -64,16 +69,34 @@ func (s *AuthService) OpenRegistration() bool { return s.cfg.OpenRegistration }
 // SetOpenRegistration changes it; tests use it before serving.
 func (s *AuthService) SetOpenRegistration(open bool) { s.cfg.OpenRegistration = open }
 
+// Email is the server's email; nil if it has none.
+func (s *AuthService) Email() *Email { return s.cfg.Email }
+
+// SetEmail changes it, and SetRequireTwoFactor whether every account
+// needs sign-in codes; tests use them before serving.
+func (s *AuthService) SetEmail(e *Email)           { s.cfg.Email = e }
+func (s *AuthService) SetRequireTwoFactor(on bool) { s.cfg.RequireTwoFactor = on }
+
+// RequireTwoFactor reports whether every account needs a sign-in code.
+// Without email, none does (§18.6).
+func (s *AuthService) RequireTwoFactor() bool { return s.cfg.RequireTwoFactor && s.cfg.Email.Enabled() }
+
 // Register creates a user together with their default library: the
 // library, the owner membership and the empty root directory, in one
 // transaction. With an invitation, the account gets the invitation's role
 // and quota and the invitation is used up; without one, signing up needs
-// OpenRegistration (PROTOCOL.md §18.4).
+// OpenRegistration (PROTOCOL.md §18.4), and a server with email sends a
+// link instead (SignUp, §18.5).
 func (s *AuthService) Register(ctx context.Context, in dto.RegisterInput) (dto.Registration, error) {
-	if in.Invitation == "" && !s.cfg.OpenRegistration {
-		return dto.Registration{}, apperror.RegistrationClosed()
+	if in.Invitation == "" {
+		if !s.cfg.OpenRegistration {
+			return dto.Registration{}, apperror.RegistrationClosed()
+		}
+		if s.cfg.Email.Enabled() {
+			return dto.Registration{}, apperror.EmailLinkRequired()
+		}
 	}
-	return s.createAccount(ctx, in, models.UserRoleUser, nil)
+	return s.createAccount(ctx, in, models.UserRoleUser, nil, false)
 }
 
 // hashPassword hashes a new password.
@@ -92,7 +115,9 @@ func (s *AuthService) hashPassword(password string) (string, error) {
 // createAccount creates a user with their default library. Registering
 // and admins creating accounts (PROTOCOL.md §18.2) both use it. With
 // in.Invitation, the invitation's role and quota replace role and quota.
-func (s *AuthService) createAccount(ctx context.Context, in dto.RegisterInput, role models.UserRole, quota *int64) (dto.Registration, error) {
+// The address counts as confirmed when an admin made the account or it
+// came from an invitation, whose link went to it (§18.5).
+func (s *AuthService) createAccount(ctx context.Context, in dto.RegisterInput, role models.UserRole, quota *int64, byAdmin bool) (dto.Registration, error) {
 	hash, err := s.hashPassword(in.Password)
 	if err != nil {
 		return dto.Registration{}, err
@@ -105,6 +130,10 @@ func (s *AuthService) createAccount(ctx context.Context, in dto.RegisterInput, r
 		PasswordHash: hash,
 		Role:         role,
 		QuotaBytes:   quota,
+	}
+	if byAdmin || in.Invitation != "" {
+		now := s.now()
+		user.EmailVerifiedAt = &now
 	}
 	library := &models.Library{ID: uuid.New(), Name: config.DefaultLibraryName, EventSeq: 0, MinRetainedSeq: 1}
 
@@ -154,10 +183,11 @@ func (s *AuthService) createAccount(ctx context.Context, in dto.RegisterInput, r
 	return dto.Registration{UserID: user.ID, DefaultLibraryID: library.ID}, nil
 }
 
-// Login checks the email and password and issues a token pair. Unknown
-// emails cost the same bcrypt work as wrong passwords, so response times
-// don't reveal which emails are registered.
-func (s *AuthService) Login(ctx context.Context, email, password string) (dto.AuthTokens, error) {
+// Login checks the email and password and issues a token pair, or where
+// the account needs a sign-in code, emails one and returns a challenge
+// (PROTOCOL.md §18.6). Unknown emails cost the same bcrypt work as wrong
+// passwords, so response times don't reveal which emails are registered.
+func (s *AuthService) Login(ctx context.Context, email, password string) (dto.SignIn, error) {
 	invalid := apperror.UnauthorizedReason("invalid email or password", apperror.ReasonInvalidCredentials)
 
 	u := s.q.User
@@ -165,19 +195,46 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (dto.Au
 	if err != nil {
 		if database.IsNotFoundError(err) {
 			_ = bcrypt.CompareHashAndPassword(s.dummyPasswordHash(), []byte(password))
-			return dto.AuthTokens{}, invalid
+			return dto.SignIn{}, invalid
 		}
-		return dto.AuthTokens{}, apperror.Internal("failed to look up user", err)
+		return dto.SignIn{}, apperror.Internal("failed to look up user", err)
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
-		return dto.AuthTokens{}, invalid
+		return dto.SignIn{}, invalid
 	}
-	// Only after the password, so this doesn't reveal which accounts exist.
+	// Only after the password, so these don't reveal which accounts exist.
 	if user.DisabledAt != nil {
-		return dto.AuthTokens{}, apperror.AccountDisabled()
+		return dto.SignIn{}, apperror.AccountDisabled()
+	}
+	if s.cfg.Email.Enabled() {
+		if user.EmailVerifiedAt == nil {
+			return dto.SignIn{}, s.askToConfirm(ctx, user.ID, user.Email)
+		}
+		if user.TwoFactor || s.cfg.RequireTwoFactor {
+			ch, err := s.challenge(ctx, user.ID, user.Email)
+			if err != nil {
+				return dto.SignIn{}, err
+			}
+			return dto.SignIn{Challenge: &ch}, nil
+		}
 	}
 
-	return s.issueTokens(ctx, s.q, user.ID)
+	tokens, err := s.issueTokens(ctx, s.q, user.ID)
+	return dto.SignIn{Tokens: tokens}, err
+}
+
+// CheckPassword reports whether password is the account's, for changes
+// that ask for it again (wrong_password).
+func (s *AuthService) CheckPassword(ctx context.Context, userID uuid.UUID, password string) error {
+	u := s.q.User
+	user, err := u.WithContext(ctx).Where(u.ID.Eq(userID)).First()
+	if err != nil {
+		return wrapInternal(err, "failed to look up user")
+	}
+	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
+		return apperror.WrongPassword()
+	}
+	return nil
 }
 
 var errRefreshReuse = errors.New("refresh token reuse")

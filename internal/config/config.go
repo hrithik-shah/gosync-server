@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/mail"
 	"net/url"
 	"os"
 	"regexp"
@@ -49,6 +50,18 @@ type Config struct {
 
 	openRegistration bool          // anyone may sign up; otherwise only by invitation (§18.4)
 	invitationTTL    time.Duration // how long an invitation link works
+
+	// Email (PROTOCOL.md §18.5): sign-up links, confirming addresses and
+	// sign-in codes. Off unless SMTP_HOST or MAIL_DIR is set.
+	smtpHost         string
+	smtpPort         int
+	smtpUsername     string
+	smtpPassword     string
+	smtpFrom         string // an address, with an optional name: gosync <noreply@example.com>
+	smtpTLS          string // starttls, tls or none
+	mailDir          string // write emails here instead of sending them (development, tests)
+	publicURL        string // the web UI's address, for links in emails
+	requireTwoFactor bool   // every sign-in needs an emailed code
 	blobGCGrace      time.Duration
 	blobGCInterval   time.Duration
 
@@ -122,7 +135,22 @@ func (c Config) UserQuota() int64    { return c.userQuota }
 
 // OpenRegistration lets anyone who can reach the server sign up. Off, the
 // default, accounts come only from admins: invitations or creating them.
-func (c Config) OpenRegistration() bool        { return c.openRegistration }
+func (c Config) OpenRegistration() bool { return c.openRegistration }
+
+// EmailEnabled reports whether the server sends email (SMTP_HOST), or
+// writes it to MAIL_DIR. Off, there are no sign-up links, addresses aren't
+// confirmed and sign-in codes can't be used (PROTOCOL.md §18.5).
+func (c Config) EmailEnabled() bool     { return c.smtpHost != "" || c.mailDir != "" }
+func (c Config) SMTPHost() string       { return c.smtpHost }
+func (c Config) SMTPPort() int          { return c.smtpPort }
+func (c Config) SMTPUsername() string   { return c.smtpUsername }
+func (c Config) SMTPPassword() string   { return c.smtpPassword }
+func (c Config) SMTPFrom() string       { return c.smtpFrom }
+func (c Config) SMTPTLS() string        { return c.smtpTLS }
+func (c Config) MailDir() string        { return c.mailDir }
+func (c Config) PublicURL() string      { return strings.TrimRight(c.publicURL, "/") }
+func (c Config) RequireTwoFactor() bool { return c.requireTwoFactor }
+
 func (c Config) InvitationTTL() time.Duration  { return c.invitationTTL }
 func (c Config) BlobGCGrace() time.Duration    { return c.blobGCGrace }
 func (c Config) BlobGCInterval() time.Duration { return c.blobGCInterval }
@@ -283,6 +311,29 @@ func Load() error {
 		return err
 	}
 
+	str("SMTP_HOST", &cfg.smtpHost)
+	if v := os.Getenv("SMTP_PORT"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("SMTP_PORT: %w", err)
+		}
+		cfg.smtpPort = n
+	}
+	str("SMTP_USERNAME", &cfg.smtpUsername)
+	str("SMTP_PASSWORD", &cfg.smtpPassword)
+	str("SMTP_FROM", &cfg.smtpFrom)
+	str("SMTP_TLS", &cfg.smtpTLS)
+	cfg.smtpTLS = strings.ToLower(cfg.smtpTLS)
+	str("MAIL_DIR", &cfg.mailDir)
+	str("PUBLIC_URL", &cfg.publicURL)
+	if v := os.Getenv("REQUIRE_TWO_FACTOR"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("REQUIRE_TWO_FACTOR must be true or false, got %q", v)
+		}
+		cfg.requireTwoFactor = b
+	}
+
 	if v := os.Getenv("COOKIE_SECURE"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -404,6 +455,9 @@ func (c Config) ValidateForServer() error {
 	if c.invitationTTL < time.Hour || c.invitationTTL > 90*24*time.Hour {
 		return errors.New("INVITATION_TTL must be between 1h and 2160h (90 days)")
 	}
+	if err := c.ValidateEmail(); err != nil {
+		return err
+	}
 	if c.downloadLinkTTL <= 0 || c.downloadLinkTTL > 24*time.Hour {
 		return errors.New("DOWNLOAD_LINK_TTL must be positive and at most 24h")
 	}
@@ -415,6 +469,42 @@ func (c Config) ValidateForServer() error {
 	}
 	if c.pushInterval <= 0 || c.pushPollInterval <= 0 {
 		return errors.New("PUSH_INTERVAL and PUSH_POLL_INTERVAL must be positive")
+	}
+	return nil
+}
+
+// ValidateEmail checks the email settings (SMTP_*, MAIL_DIR, PUBLIC_URL,
+// REQUIRE_TWO_FACTOR).
+func (c Config) ValidateEmail() error {
+	if c.smtpHost != "" && c.mailDir != "" {
+		return errors.New("set SMTP_HOST or MAIL_DIR, not both")
+	}
+	if !c.EmailEnabled() {
+		if c.requireTwoFactor {
+			return errors.New("REQUIRE_TWO_FACTOR needs email: set SMTP_HOST (sign-in codes are emailed)")
+		}
+		return nil
+	}
+	if c.smtpHost != "" || c.smtpFrom != "" {
+		if _, err := mail.ParseAddress(c.smtpFrom); err != nil {
+			return fmt.Errorf("SMTP_FROM must be an email address, like gosync <noreply@example.com>, got %q", c.smtpFrom)
+		}
+	}
+	if c.smtpHost != "" {
+		if c.smtpPort < 1 || c.smtpPort > 65535 {
+			return fmt.Errorf("SMTP_PORT must be between 1 and 65535, got %d", c.smtpPort)
+		}
+		switch c.smtpTLS {
+		case "starttls", "tls", "none":
+		default:
+			return fmt.Errorf("SMTP_TLS must be starttls, tls or none, got %q", c.smtpTLS)
+		}
+		if (c.smtpUsername == "") != (c.smtpPassword == "") {
+			return errors.New("SMTP_USERNAME and SMTP_PASSWORD go together")
+		}
+	}
+	if u, err := url.Parse(c.publicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("PUBLIC_URL must be the web UI's http:// or https:// address, for links in emails, got %q", c.publicURL)
 	}
 	return nil
 }
