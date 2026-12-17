@@ -18,8 +18,9 @@ import (
 )
 
 // SearchService finds the caller's directories and files by name, tag
-// and file type, across the libraries they're a member of (PROTOCOL.md
-// §20). It reads only: no events, no locks.
+// and file type, and files by their text, across the libraries they're a
+// member of (PROTOCOL.md §20). It reads only: no events, no locks.
+// cmd/indexer reads files' text into content_text.
 type SearchService struct {
 	db *gorm.DB
 }
@@ -67,6 +68,7 @@ type searchQuery struct {
 	exts      []string // nil: any
 	dirs      bool     // search directories
 	files     bool     // search files
+	content   bool     // search files' text too
 	libraryID *uuid.UUID
 	offset    int
 	limit     int
@@ -83,7 +85,8 @@ func parseSearch(in dto.SearchInput) (searchQuery, error) {
 	bad := func(field, rule, msg string) error {
 		return apperror.BadRequest(msg).WithDetail("field", field).WithDetail("rule", rule)
 	}
-	q := searchQuery{query: strings.TrimSpace(in.Query), libraryID: in.LibraryID, limit: in.Limit, dirs: true, files: true}
+	q := searchQuery{query: strings.TrimSpace(in.Query), libraryID: in.LibraryID, limit: in.Limit, dirs: true, files: true,
+		content: !in.NamesOnly}
 	if len(q.query) > config.MaxSearchQueryBytes {
 		return q, bad("q", "max_length", fmt.Sprintf("q must be at most %d bytes", config.MaxSearchQueryBytes))
 	}
@@ -152,7 +155,7 @@ func (q searchQuery) branch(kind, table, alias, tagColumn string) string {
 		rank = fmt.Sprintf(`(CASE WHEN lower(%[1]s.name) = lower(@query) THEN 3 WHEN %[1]s.name ILIKE @prefix THEN 2 ELSE 1 END
 			+ word_similarity(@query, %[1]s.name))`, alias)
 	}
-	fmt.Fprintf(&b, `SELECT '%s' AS kind, %s.id, %s.name, %s AS rank FROM %s %s
+	fmt.Fprintf(&b, `SELECT '%s' AS kind, %s.id, %s.name, %s AS rank, 'name' AS match FROM %s %s
 		WHERE %s.deleted_at IS NULL
 		  AND %s.library_id IN (SELECT library_id FROM library_members WHERE user_id = @user)`,
 		kind, alias, alias, rank, table, alias, alias, alias)
@@ -162,21 +165,86 @@ func (q searchQuery) branch(kind, table, alias, tagColumn string) string {
 	if kind == "directory" {
 		b.WriteString(` AND d.parent_id IS NOT NULL`) // the root is the library
 	}
-	for i := range q.words {
-		fmt.Fprintf(&b, ` AND %s.name ILIKE @w%d`, alias, i)
+	if len(q.words) > 0 {
+		fmt.Fprintf(&b, ` AND %s`, q.nameMatches(alias))
 	}
-	for i := range q.tags {
-		fmt.Fprintf(&b, ` AND EXISTS (SELECT 1 FROM tags t WHERE t.%s = %s.id AND lower(t.name) = lower(@t%d))`, tagColumn, alias, i)
-	}
-	if kind == "file" && q.exts != nil {
-		fmt.Fprintf(&b, ` AND %s IN @exts`, extensionOf(alias+".name"))
-	}
+	q.filters(&b, alias, tagColumn)
 	return b.String()
 }
 
+// nameMatches is SQL for: every word is in the name.
+func (q searchQuery) nameMatches(alias string) string {
+	conds := make([]string, len(q.words))
+	for i := range q.words {
+		conds[i] = fmt.Sprintf(`%s.name ILIKE @w%d`, alias, i)
+	}
+	return strings.Join(conds, " AND ")
+}
+
+// filters writes the tags and type a search is limited to.
+func (q searchQuery) filters(b *strings.Builder, alias, tagColumn string) {
+	for i := range q.tags {
+		fmt.Fprintf(b, ` AND EXISTS (SELECT 1 FROM tags t WHERE t.%s = %s.id AND lower(t.name) = lower(@t%d))`, tagColumn, alias, i)
+	}
+	if tagColumn == "file_id" && q.exts != nil {
+		fmt.Fprintf(b, ` AND %s IN @exts`, extensionOf(alias+".name"))
+	}
+}
+
+// contentBranch finds files whose text has every word, where their name
+// doesn't: the text of any of a file's heads (a file with a conflict has
+// more than one). Its ranks are below 1, so they come after the names:
+// the most relevant first, unless more than MaxRankedContent match.
+// Ranking reads each one's index, so then they come by name instead.
+func (q searchQuery) contentBranch() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `SELECT 'file' AS kind, m.id, m.name,
+		max(CASE WHEN m.total <= %d
+			THEN (SELECT ts_rank_cd(c.tsv, CAST(@tsq AS tsquery), 32) FROM content_text c WHERE c.content_hash = m.content_hash)
+			ELSE 0 END) AS rank, 'content' AS match
+		FROM (
+			SELECT f.id, f.name, c.content_hash, count(*) OVER () AS total
+			FROM content_text c
+			JOIN file_versions v ON v.content_hash = c.content_hash
+			JOIN file_heads h ON h.version_id = v.id
+			JOIN files f ON f.id = h.file_id
+			WHERE c.tsv @@ CAST(@tsq AS tsquery)
+			  AND f.deleted_at IS NULL
+			  AND f.library_id IN (SELECT library_id FROM library_members WHERE user_id = @user)`, config.MaxRankedContent)
+	if q.libraryID != nil {
+		b.WriteString(` AND f.library_id = @library`)
+	}
+	fmt.Fprintf(&b, ` AND NOT (%s)`, q.nameMatches("f"))
+	q.filters(&b, "f", "file_id")
+	b.WriteString(`) m GROUP BY m.id, m.name`)
+	return b.String()
+}
+
+// textQuery is the search as a full-text query: the words as the
+// indexer's text configuration splits them ('simple': no stemming, no
+// stop words, any language), all of them, each the start of a word if
+// it's 3 characters or more. Also the words themselves, for snippets.
+func textQuery(db *gorm.DB, query string) (tsq string, lexemes []string, err error) {
+	err = db.Raw(`SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple', ?))) AS lexeme`, query).Scan(&lexemes).Error
+	if err != nil || len(lexemes) == 0 {
+		return "", nil, err
+	}
+	terms := make([]string, len(lexemes))
+	for i, l := range lexemes {
+		terms[i] = "'" + tsEscaper.Replace(l) + "'"
+		if utf8.RuneCountInString(l) >= 3 {
+			terms[i] += ":*"
+		}
+	}
+	return strings.Join(terms, " & "), lexemes, nil
+}
+
+var tsEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`)
+
 type searchRow struct {
-	Kind string
-	ID   uuid.UUID
+	Kind  string
+	ID    uuid.UUID
+	Match string
 }
 
 // Search finds live directories and files in the user's libraries: the
@@ -212,8 +280,24 @@ func (s *SearchService) Search(ctx context.Context, userID uuid.UUID, in dto.Sea
 
 	// One snapshot, so the items found are the items loaded.
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var lexemes []string
+		if q.files && q.content && len(q.words) > 0 {
+			tsq, ls, err := textQuery(tx, q.query)
+			if err != nil {
+				return err
+			}
+			if tsq != "" {
+				args["tsq"], lexemes = tsq, ls
+				branches = append(branches, q.contentBranch())
+				// The planner may scan every file's index for a common word,
+				// which reads them all; the full-text index reads none.
+				if err := tx.Exec(`SET LOCAL enable_seqscan = off`).Error; err != nil {
+					return err
+				}
+			}
+		}
 		var rows []searchRow
-		err := tx.Raw(`SELECT kind, id FROM (`+strings.Join(branches, " UNION ALL ")+`) r
+		err := tx.Raw(`SELECT kind, id, match FROM (`+strings.Join(branches, " UNION ALL ")+`) r
 			ORDER BY rank DESC, lower(name) COLLATE "C", name COLLATE "C", kind, id
 			OFFSET @offset LIMIT @limit`, args).Scan(&rows).Error
 		if err != nil {
@@ -226,7 +310,10 @@ func (s *SearchService) Search(ctx context.Context, userID uuid.UUID, in dto.Sea
 			}
 		}
 		page.Results, err = searchResults(tx, rows)
-		return err
+		if err != nil {
+			return err
+		}
+		return addSnippets(tx, page.Results, args["tsq"], lexemes)
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return dto.SearchPage{}, wrapInternal(err, "failed to search")
@@ -289,11 +376,92 @@ func searchResults(db *gorm.DB, rows []searchRow) ([]dto.SearchResult, error) {
 	for _, r := range rows {
 		if r.Kind == "directory" {
 			d := dirs[r.ID]
-			out = append(out, dto.SearchResult{LibraryID: d.LibraryID, Type: "directory", Directory: &d, Path: pathTo(ancestors, d.ParentID)})
+			out = append(out, dto.SearchResult{LibraryID: d.LibraryID, Type: "directory", Directory: &d,
+				Path: pathTo(ancestors, d.ParentID), Match: r.Match})
 		} else {
 			f := files[r.ID]
-			out = append(out, dto.SearchResult{LibraryID: f.LibraryID, Type: "file", File: &f, Path: pathTo(ancestors, &f.ParentID)})
+			out = append(out, dto.SearchResult{LibraryID: f.LibraryID, Type: "file", File: &f,
+				Path: pathTo(ancestors, &f.ParentID), Match: r.Match})
 		}
 	}
 	return out, nil
+}
+
+// Snippets are this many characters of a file's text, starting a little
+// before the first word searched for.
+const (
+	snippetLength = 240
+	snippetBefore = 60
+)
+
+type snippetRow struct {
+	FileID   uuid.UUID
+	Text     string
+	CutStart bool
+	CutEnd   bool
+}
+
+// addSnippets adds, to the results that matched by content, the text
+// around the first of the words in the best matching head. Only the
+// snippet leaves the database, not the text.
+func addSnippets(db *gorm.DB, results []dto.SearchResult, tsq any, lexemes []string) error {
+	var ids []uuid.UUID
+	for _, r := range results {
+		if r.Match == "content" {
+			ids = append(ids, r.File.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var rows []snippetRow
+	err := db.Raw(`
+		SELECT DISTINCT ON (s.file_id) s.file_id, substring(s.body FROM s.start FOR @len) AS text,
+			s.start > 1 AS cut_start, s.start + @len <= char_length(s.body) AS cut_end
+		FROM (
+			SELECT h.file_id, c.body, ts_rank_cd(c.tsv, CAST(@tsq AS tsquery), 32) AS rank,
+				greatest(coalesce((
+					SELECT min(p) FROM (SELECT strpos(lc.lower_body, l) AS p FROM unnest(string_to_array(@lexemes, ' ')) AS l) x
+					WHERE p > 0), 1) - @before, 1) AS start
+			FROM file_heads h
+			JOIN file_versions v ON v.id = h.version_id
+			JOIN content_text c ON c.content_hash = v.content_hash
+			CROSS JOIN LATERAL (SELECT lower(c.body) AS lower_body OFFSET 0) lc
+			WHERE h.file_id IN @ids AND c.tsv @@ CAST(@tsq AS tsquery)
+		) s
+		ORDER BY s.file_id, s.rank DESC`,
+		map[string]any{"ids": ids, "tsq": tsq, "lexemes": strings.Join(lexemes, " "), "len": snippetLength, "before": snippetBefore},
+	).Scan(&rows).Error
+	if err != nil {
+		return err
+	}
+	snippets := make(map[uuid.UUID]string, len(rows))
+	for _, r := range rows {
+		snippets[r.FileID] = snippet(r)
+	}
+	for i := range results {
+		if s, ok := snippets[results[i].File.ID]; ok && results[i].Match == "content" {
+			results[i].Snippet = &s
+		}
+	}
+	return nil
+}
+
+// snippet tidies a window of text: on one line, without the parts of
+// words cut off at either end, which are marked with an ellipsis.
+func snippet(r snippetRow) string {
+	text := strings.Join(strings.Fields(r.Text), " ")
+	if r.CutStart {
+		if i := strings.IndexByte(text, ' '); i >= 0 && i < len(text)/3 {
+			text = text[i+1:]
+		}
+		text = "…" + text
+	}
+	if r.CutEnd {
+		if i := strings.LastIndexByte(text, ' '); i > len(text)*2/3 {
+			text = text[:i]
+		}
+		text += "…"
+	}
+	return text
 }

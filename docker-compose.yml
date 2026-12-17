@@ -18,6 +18,11 @@ name: gosync
 # http://localhost:8025:
 #
 #   docker compose --profile mail up -d --build --wait
+#
+# The indexer reads stored files' text so search can find words inside
+# them (PROTOCOL.md §20.3). It starts with the rest; to run without it:
+#
+#   docker compose up -d --build --wait --scale indexer=0
 
 x-app-env: &app-env
   APP_ENV: ${APP_ENV:-development}
@@ -73,6 +78,14 @@ x-app-env: &app-env
   APNS_TOPIC: ${APNS_TOPIC:-}
   PUSH_INTERVAL: ${PUSH_INTERVAL:-5s}
   PUSH_POLL_INTERVAL: ${PUSH_POLL_INTERVAL:-1s}
+  # Reading files' text for search (PROTOCOL.md §20.3): the indexer service.
+  INDEX_WORKERS: ${INDEX_WORKERS:-2}
+  INDEX_POLL_INTERVAL: ${INDEX_POLL_INTERVAL:-2s}
+  INDEX_SWEEP_INTERVAL: ${INDEX_SWEEP_INTERVAL:-1h}
+  INDEX_MAX_FILE_SIZE: ${INDEX_MAX_FILE_SIZE:-100MiB}
+  INDEX_MAX_TEXT: ${INDEX_MAX_TEXT:-1MiB}
+  INDEX_TIMEOUT: ${INDEX_TIMEOUT:-2m}
+  INDEX_PDFTOTEXT: ${INDEX_PDFTOTEXT:-pdftotext}
   # Container-to-container: the server reaches Postgres by service name on
   # its internal port, whatever POSTGRES_HOST/PORT say for local runs.
   POSTGRES_HOST: postgres
@@ -126,6 +139,27 @@ services:
       migrate:
         condition: service_completed_successfully
       # Only with --profile garage.
+      garage-init:
+        condition: service_completed_successfully
+        required: false
+
+  # Reads stored files' text for search. It needs no ports, only the
+  # database and the content storage, which it reads and never writes.
+  # Run more for a large backlog: docker compose up -d --scale indexer=3
+  indexer:
+    image: gosync-indexer:dev
+    build:
+      context: .
+      target: indexer
+    restart: unless-stopped
+    environment: *app-env
+    volumes:
+      - blob_data:/data/blobs:ro
+    # A crafted document can't take the host's memory with it.
+    mem_limit: ${INDEX_MEMORY_LIMIT:-1g}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       garage-init:
         condition: service_completed_successfully
         required: false

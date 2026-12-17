@@ -38,6 +38,13 @@ func (c *SearchController) Search(w http.ResponseWriter, r *http.Request) error 
 		}
 		in.LibraryID = &id
 	}
+	if query.Get("content") != "" {
+		content, err := httputil.QueryBool(r, "content")
+		if err != nil {
+			return err
+		}
+		in.NamesOnly = !content
+	}
 	limit, err := httputil.QueryInt(r, "limit", config.DefaultSearchPage, 1, config.MaxSearchPage, false)
 	if err != nil {
 		return err

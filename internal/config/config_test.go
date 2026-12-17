@@ -245,3 +245,57 @@ func TestLoadPushSettings(t *testing.T) {
 		t.Error("accepted a missing APNS_KEY_FILE")
 	}
 }
+
+func TestIndexerSettings(t *testing.T) {
+	// The indexer needs no JWT secret: it serves nothing.
+	if err := Defaults.ValidateForIndexer(); err != nil {
+		t.Fatalf("rejected the defaults: %v", err)
+	}
+	if Defaults.IndexWorkers() != 2 || Defaults.IndexMaxText() != 1<<20 || Defaults.IndexMaxFileSize() != 100<<20 ||
+		Defaults.IndexPDFToText() != "pdftotext" || Defaults.IndexTimeout() != 2*time.Minute {
+		t.Errorf("unexpected defaults")
+	}
+	tests := []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"no workers", func(c *Config) { c.indexWorkers = 0 }},
+		{"too many workers", func(c *Config) { c.indexWorkers = 65 }},
+		{"zero poll interval", func(c *Config) { c.indexPollInterval = 0 }},
+		{"zero sweep interval", func(c *Config) { c.indexSweepInterval = 0 }},
+		{"zero timeout", func(c *Config) { c.indexTimeout = 0 }},
+		{"zero max file size", func(c *Config) { c.indexMaxFileSize = 0 }},
+		{"too little text", func(c *Config) { c.indexMaxText = 100 }},
+		{"too much text", func(c *Config) { c.indexMaxText = MaxIndexText + 1 }},
+		{"unknown storage backend", func(c *Config) { c.storageBackend = "ftp" }},
+		{"bad log level", func(c *Config) { c.logLevel = "loud" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Defaults
+			tt.edit(&c)
+			if err := c.ValidateForIndexer(); err == nil {
+				t.Error("accepted an invalid config")
+			}
+		})
+	}
+
+	t.Setenv("INDEX_WORKERS", "4")
+	t.Setenv("INDEX_MAX_TEXT", "2MiB")
+	t.Setenv("INDEX_MAX_FILE_SIZE", "1GiB")
+	t.Setenv("INDEX_TIMEOUT", "30s")
+	t.Setenv("INDEX_PDFTOTEXT", "none")
+	if err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	c := Get()
+	if c.IndexWorkers() != 4 || c.IndexMaxText() != 2<<20 || c.IndexMaxFileSize() != 1<<30 || c.IndexTimeout() != 30*time.Second ||
+		c.IndexPDFToText() != "" {
+		t.Errorf("loaded %d workers, %d text, %d file size, %v, %q", c.IndexWorkers(), c.IndexMaxText(), c.IndexMaxFileSize(),
+			c.IndexTimeout(), c.IndexPDFToText())
+	}
+	t.Setenv("INDEX_WORKERS", "many")
+	if err := Load(); err == nil {
+		t.Error("loaded INDEX_WORKERS=many")
+	}
+}

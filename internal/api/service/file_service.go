@@ -691,6 +691,11 @@ func (w *libraryTx) insertVersion(fileID uuid.UUID, in dto.NewVersionInput, pare
 	if err := w.tx.Create(&v).Error; err != nil {
 		return dto.Version{}, err
 	}
+	// New content waits for the indexer (PROTOCOL.md §20.3), which reads
+	// each distinct content once.
+	if err := w.tx.Exec(`INSERT INTO content_text (content_hash) VALUES (?) ON CONFLICT DO NOTHING`, v.ContentHash).Error; err != nil {
+		return dto.Version{}, err
+	}
 	if len(parents) > 0 {
 		rows := make([]models.FileVersionParent, len(parents))
 		for i, p := range parents {

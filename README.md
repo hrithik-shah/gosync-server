@@ -27,8 +27,10 @@ quickly, and stores each file's full version history, conflicts included.
   sees. Changes to folder and file tags are events, so they sync like
   renames, and the server suggests the tags a library already uses.
 - **Search:** find folders and files across your libraries by name, tag
-  and file type. Postgres's trigram indexes keep name searches fast, so
-  nothing else needs to run.
+  and file type, and files by the words inside them: text, HTML, PDFs,
+  Word, Excel, PowerPoint, OpenDocument and EPUB files. Postgres does the
+  searching, with trigram indexes for names and full-text indexes for
+  contents; an indexer process reads files' text in the background.
 - **Admins:** admin accounts manage accounts (inviting, creating,
   disabling, deleting, setting passwords) and storage quotas, and can see
   every library's name, owner, people and size, and delete it. They can't
@@ -131,6 +133,21 @@ docker compose --profile garage up -d --build --wait
 `S3_BUCKET` can list several buckets. New content is spread over them, and
 more can be added later without moving anything (PROTOCOL.md §14.5).
 
+**Search inside files:** `make up` also starts the indexer, which reads
+the text of what's stored so search can find files by what they say. New
+files are searchable within seconds; a library that existed before the
+indexer takes a while to be read. Its image has poppler's `pdftotext` for
+PDFs. The `INDEX_*` settings in `.env.example` tune it, and more indexers
+share a backlog:
+
+```bash
+docker compose up -d --scale indexer=3
+```
+
+Files' text is stored in the database beside their names. To search names
+only, run without it: `docker compose up -d --scale indexer=0`
+(PROTOCOL.md §20.3).
+
 **Push notifications:** set `APNS_KEY`, `APNS_KEY_ID`, `APNS_TEAM_ID` and
 `APNS_TOPIC` from an APNs key (.p8) in your Apple developer account and
 the iOS app's bundle ID. Without them, the server stores devices' push
@@ -147,12 +164,13 @@ Needs Go 1.26 and Docker (for Postgres).
 
 ```bash
 make run               # Postgres in Docker, migrations, then the server with go run
+make run-indexer       # beside it, to search inside files (PDFs need pdftotext)
 make test-integration  # all tests, against the compose Postgres
 ```
 
 | Command | What it does |
 |---|---|
-| `make build` | Builds `bin/gosync`, `bin/gosync-migrate` and `bin/gosync-admin` |
+| `make build` | Builds `bin/gosync`, `bin/gosync-migrate`, `bin/gosync-admin` and `bin/gosync-indexer` |
 | `make test` | Unit tests only; tests that need Postgres are skipped |
 | `make test-integration` | Every test, with the race detector, against the compose Postgres |
 | `make lint` | `gofmt` and `go vet` |
@@ -163,6 +181,8 @@ make test-integration  # all tests, against the compose Postgres
 
 Integration tests create a fresh database for each test on the Postgres at
 `GOSYNC_TEST_DATABASE_URL`; `make test-integration` sets it from `.env`.
+The PDF tests skip where `pdftotext` isn't installed (`brew install
+poppler`, or `apt install poppler-utils`).
 
 **What the tests cover:**
 - **Contract:** every request and response in the router tests is checked
@@ -185,11 +205,13 @@ Integration tests create a fresh database for each test on the Postgres at
 |---|---|
 | `cmd/server` | The server |
 | `cmd/migrate` | Applies database migrations (run once per deploy, before the server) |
+| `cmd/indexer` | Reads stored files' text for search; runs beside the server |
 | `cmd/gen` | Generates the typed query code in `internal/api/repository` |
 | `internal/api/router` | Routes and middleware wiring; most integration tests live here |
 | `internal/api/controller` | HTTP handlers: decode, call a service, encode |
 | `internal/api/service` | The logic: the locked write path, events, versions, sync, content, background jobs |
 | `internal/api/middleware` | Auth, devices, library access, rate limits, errors, request IDs |
+| `internal/indexer` | Reading text out of files, and the indexer's queue |
 | `internal/merkle`, `internal/chunker` | The Merkle hash format and the content-defined chunker |
 | `internal/storage` | Content storage: local disk, S3, and a pool of buckets |
 | `internal/push` | The APNs client, and a fake APNs server for tests (`pushtest`) |
@@ -201,4 +223,4 @@ Integration tests create a fresh database for each test on the Postgres at
 
 CI (`.github/workflows/ci.yml`) runs the lint, the full test suite against
 Postgres, a check that generated code is current, and the Docker smoke test
-with local storage and with Garage.
+with local storage and with Garage, search inside files included.

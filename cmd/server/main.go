@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"gosync/internal/database"
 	"gosync/internal/mail"
 	"gosync/internal/push"
+	"gosync/internal/setup"
 	"gosync/internal/storage"
 )
 
@@ -45,7 +45,7 @@ func run() error {
 	}
 	cfg := config.Get()
 
-	logger, err := newLogger(cfg)
+	logger, err := setup.Logger(cfg)
 	if err != nil {
 		return err
 	}
@@ -61,7 +61,7 @@ func run() error {
 	}
 	defer database.Close(db)
 
-	store, err := newStorage(cfg)
+	store, err := setup.Storage(cfg)
 	if err != nil {
 		return err
 	}
@@ -228,51 +228,4 @@ func warnTwoFactorWithoutEmail(ctx context.Context, db *gorm.DB) {
 	if err := db.WithContext(ctx).Raw(`SELECT count(*) FROM users WHERE two_factor`).Scan(&n).Error; err == nil && n > 0 {
 		slog.Warn("accounts with sign-in codes on sign in with just their password while email is off", "accounts", n)
 	}
-}
-
-func newLogger(cfg config.Config) (*slog.Logger, error) {
-	level, err := config.ParseLogLevel(cfg.LogLevel())
-	if err != nil {
-		return nil, err
-	}
-	opts := &slog.HandlerOptions{Level: level}
-	if strings.EqualFold(cfg.LogFormat(), "json") {
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts)), nil
-	}
-	return slog.New(slog.NewTextHandler(os.Stdout, opts)), nil
-}
-
-// newStorage opens the configured content storage: one local directory,
-// or a pool of S3 buckets (PROTOCOL.md §14.5).
-func newStorage(cfg config.Config) (storage.Storage, error) {
-	if cfg.StorageBackend() == "s3" {
-		slog.Info("content storage: s3", "endpoint", cfg.S3Endpoint(),
-			"buckets", cfg.S3Buckets(), "read_only_buckets", cfg.S3ReadOnlyBuckets())
-		var members []storage.Member
-		add := func(bucket string, writable bool) error {
-			s, err := storage.NewS3(storage.S3Config{
-				Endpoint:        cfg.S3Endpoint(),
-				Region:          cfg.S3Region(),
-				Bucket:          bucket,
-				AccessKeyID:     cfg.S3AccessKeyID(),
-				SecretAccessKey: cfg.S3SecretAccessKey(),
-				Prefix:          cfg.S3Prefix(),
-			})
-			members = append(members, storage.Member{Name: bucket, Store: s, Writable: writable})
-			return err
-		}
-		for _, b := range cfg.S3Buckets() {
-			if err := add(b, true); err != nil {
-				return nil, err
-			}
-		}
-		for _, b := range cfg.S3ReadOnlyBuckets() {
-			if err := add(b, false); err != nil {
-				return nil, err
-			}
-		}
-		return storage.NewPool(members)
-	}
-	slog.Info("content storage: local", "dir", cfg.StorageDir())
-	return storage.NewLocal(cfg.StorageDir())
 }

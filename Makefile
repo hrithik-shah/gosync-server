@@ -6,18 +6,22 @@ export
 APP_PORT ?= 8080
 TEST_DATABASE_URL ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable
 
-.PHONY: help build run test test-integration lint migrate migrate-status gen db-up up down logs smoke
+.PHONY: help build run run-indexer test test-integration lint migrate migrate-status gen db-up up down logs smoke
 
 help: ## List targets
 	@grep -hE '^[a-z-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
 
-build: ## Build the server, migrate and admin binaries into bin/
+build: ## Build the server, migrate, admin and indexer binaries into bin/
 	go build -o bin/gosync ./cmd/server
 	go build -o bin/gosync-migrate ./cmd/migrate
 	go build -o bin/gosync-admin ./cmd/admin
+	go build -o bin/gosync-indexer ./cmd/indexer
 
 run: db-up migrate ## Run the server locally against the compose database
 	go run ./cmd/server
+
+run-indexer: ## Read stored files' text for search, beside `make run` (PDFs need pdftotext)
+	go run ./cmd/indexer
 
 test: ## Unit tests (database tests are skipped)
 	go test -race ./...

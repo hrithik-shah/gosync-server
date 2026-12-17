@@ -694,7 +694,7 @@ Tags are not part of the item's synced state:
 
 Give at least one of these; an item must match every one given (`400 invalid_request` with `rule: required` otherwise).
 
-- **`q`, the name:** each word of `q` must appear somewhere in the item's name, without regard to case: `inv 2026` finds `Invoices 2026` and `2026 invoice.pdf`. At least one word must be 3 characters or more (`rule: min_length`), so the server's name index can serve it. `q` is at most 200 bytes. `%`, `_` and `\` match themselves.
+- **`q`, the name or the text:** each word of `q` must appear somewhere in the item's name, without regard to case: `inv 2026` finds `Invoices 2026` and `2026 invoice.pdf`. At least one word must be 3 characters or more (`rule: min_length`), so the server's name index can serve it. `q` is at most 200 bytes. `%`, `_` and `\` match themselves. Files whose text has the words are found too (§20.3), unless `content=false`.
 - **`tag`, tags:** the item must have every tag given, matched without regard to case (§19). Repeat the parameter for more, up to 10. Tags are normalized as when they're added, so a tag that couldn't be added is `400 invalid_tag`. A directory's tags don't apply to what is in it.
 - **`type`, the kind of item:** `folder` finds directories only. The others find files by the extension of their name, which is what follows the name's last `.`, in any case. A name whose only `.` comes first (`.bashrc`) has none.
 
@@ -718,6 +718,30 @@ Give at least one of these; an item must match every one given (`400 invalid_req
 
 Results are `SearchResult`s: the item, as a `Directory` or `File` with its tags, and its `path` from the library's root down to its parent, as starred items have (§12). With `q`, the best matches come first: an item named exactly `q`, then names starting with `q`, then by how closely a part of the name matches it. Ties, and every search without `q`, are by name without regard to case, then byte by byte.
 
+Then come files found by their text (§20.3), with `match: content` and a `snippet`; everything else has `match: name`. The most relevant come first, by how close together the words are, unless more than 1000 files' text matches: then they come by name, since ranking them all would read every one's index.
+
 Pages are `limit` long (default 50, at most 200), and `next_cursor` gets the next. A search returns at most its first 1000 results: past them, `next_cursor` is `null`. Narrow the search instead.
 
 A cursor counts results, so an item added, renamed or deleted between pages can move others across a page's edge: one may appear twice or be missed. Search answers what was true when each page was read; the sync protocol, not search, is how a client keeps its copy of the tree.
+
+### 20.3 Inside files
+
+An indexer (`cmd/indexer`, `gosync-indexer`) reads the text of stored content so `q` can find files by what they say. It runs beside the server, as one process or several, with the same database and content storage; the server itself never reads files' text. Without an indexer, search finds names only.
+
+- **What's read.** Content is read once, however many files have it, and only as a file's current content (a head, §6): old versions aren't searched. A file with a conflict is found by any of its heads. The indexer tells what content is from its bytes, not its name, and reads:
+
+  | Format | What's read |
+  |---|---|
+  | Text | UTF-8, UTF-16 with a byte-order mark, or else Windows-1252: anything without NUL bytes and with few control characters, such as `.txt`, `.md`, `.csv`, source code |
+  | HTML and XML | the text, without tags, scripts, styles and comments |
+  | PDF | the text, with poppler's `pdftotext`; scanned pages have none |
+  | Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`) | the body, headers, footers, notes and comments; sheet names and cells' text; slides and speaker notes |
+  | OpenDocument (`.odt`, `.ods`, `.odp`) | the document's text |
+  | EPUB | the book's pages, in reading order |
+
+  Anything else, such as images, audio, video, archives and the older binary Office formats, is skipped, and so are PDFs and documents larger than `INDEX_MAX_FILE_SIZE` (100 MiB). Of each file, at most `INDEX_MAX_TEXT` (1 MiB) of text is kept: words past it aren't found. Text so varied that its index would pass Postgres's 1 MB limit for one is shortened until it fits.
+- **When.** The server queues content as versions are stored. Each indexer reads `INDEX_WORKERS` files at a time and looks for more every `INDEX_POLL_INTERVAL`, so new files are usually searchable within seconds; a large backlog, such as an existing library when the indexer first runs, takes longer, and more indexers share it. Content that fails to be read, because storage was unreachable or it ran past `INDEX_TIMEOUT`, is tried twice more, a minute and two minutes later, then given up on; so is content that keeps stopping the indexer. Damaged or encrypted files are given up on at once. Every `INDEX_SWEEP_INTERVAL` an indexer queues anything missed and deletes the text of content no file has had for an hour. A deleted file keeps its text, which comes back with it.
+- **Matching.** The text is split into words at spaces and punctuation, in any language, with no stemming and no stop words: `q`'s words are split the same way, and each must start a word in the text, without regard to case (`budg` finds `budget`; one of 1 or 2 characters must be a whole word). The words can be anywhere in the text, in any order. A file whose name has every word of `q` is found by its name, not its text, so it appears once.
+- **Snippets.** A `snippet` is about 240 characters of the text, starting a little before the first of the words found, on one line. It's cut between words, and `…` marks where.
+- **Upgrades.** An indexer that reads more than an older one (a newer extractor version) reads all content again when it starts; meanwhile search uses the text already read. PDFs skipped because `pdftotext` wasn't installed are read once an indexer that has it starts.
+- **Privacy.** Files' text is stored in the database, in `content_text`, beside the rest of the library's metadata. It's found only through files the caller can list: two users with the same content each find only their own file. Anyone with the database can read it, as with the names of files. Run no indexer to keep files' text out of the database; `INDEX_PDFTOTEXT=none` keeps PDFs' out.

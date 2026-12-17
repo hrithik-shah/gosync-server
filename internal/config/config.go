@@ -81,6 +81,16 @@ type Config struct {
 	pushInterval     time.Duration
 	pushPollInterval time.Duration
 
+	// The indexer (cmd/indexer), which reads files' text for search
+	// (PROTOCOL.md §20.3).
+	indexWorkers       int
+	indexPollInterval  time.Duration
+	indexSweepInterval time.Duration
+	indexMaxFileSize   int64 // largest PDF or document read
+	indexMaxText       int64 // most text kept of one file
+	indexTimeout       time.Duration
+	indexPDFToText     string // the pdftotext command; "" reads no PDFs
+
 	postgresHost     string
 	postgresPort     string
 	postgresUser     string
@@ -175,6 +185,16 @@ func (c Config) APNSTeamID() string              { return c.apnsTeamID }
 func (c Config) APNSTopic() string               { return c.apnsTopic }
 func (c Config) PushInterval() time.Duration     { return c.pushInterval }
 func (c Config) PushPollInterval() time.Duration { return c.pushPollInterval }
+
+func (c Config) IndexWorkers() int                 { return c.indexWorkers }
+func (c Config) IndexPollInterval() time.Duration  { return c.indexPollInterval }
+func (c Config) IndexSweepInterval() time.Duration { return c.indexSweepInterval }
+func (c Config) IndexMaxFileSize() int64           { return c.indexMaxFileSize }
+func (c Config) IndexMaxText() int64               { return c.indexMaxText }
+func (c Config) IndexTimeout() time.Duration       { return c.indexTimeout }
+
+// IndexPDFToText is the command that reads PDFs' text, or "" for none.
+func (c Config) IndexPDFToText() string { return c.indexPDFToText }
 
 func (c Config) PostgresHost() string     { return c.postgresHost }
 func (c Config) PostgresPort() string     { return c.postgresPort }
@@ -374,6 +394,35 @@ func Load() error {
 		return err
 	}
 
+	if v := os.Getenv("INDEX_WORKERS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("INDEX_WORKERS: %w", err)
+		}
+		cfg.indexWorkers = n
+	}
+	if err := dur("INDEX_POLL_INTERVAL", &cfg.indexPollInterval); err != nil {
+		return err
+	}
+	if err := dur("INDEX_SWEEP_INTERVAL", &cfg.indexSweepInterval); err != nil {
+		return err
+	}
+	if err := size("INDEX_MAX_FILE_SIZE", &cfg.indexMaxFileSize); err != nil {
+		return err
+	}
+	if err := size("INDEX_MAX_TEXT", &cfg.indexMaxText); err != nil {
+		return err
+	}
+	if err := dur("INDEX_TIMEOUT", &cfg.indexTimeout); err != nil {
+		return err
+	}
+	if v, ok := os.LookupEnv("INDEX_PDFTOTEXT"); ok {
+		cfg.indexPDFToText = strings.TrimSpace(v)
+		if strings.EqualFold(cfg.indexPDFToText, "none") {
+			cfg.indexPDFToText = ""
+		}
+	}
+
 	str("POSTGRES_HOST", &cfg.postgresHost)
 	str("POSTGRES_PORT", &cfg.postgresPort)
 	str("POSTGRES_USER", &cfg.postgresUser)
@@ -415,30 +464,8 @@ func (c Config) ValidateForServer() error {
 	if c.eventRetentionCount < 1 || c.eventRetentionAge <= 0 || c.eventPruneInterval <= 0 {
 		return errors.New("EVENT_RETENTION_COUNT, EVENT_RETENTION_AGE and EVENT_PRUNE_INTERVAL must be positive")
 	}
-	switch c.storageBackend {
-	case "local":
-		if c.storageDir == "" {
-			return errors.New("STORAGE_DIR must be set when STORAGE_BACKEND=local")
-		}
-	case "s3":
-		if c.s3Endpoint == "" || c.s3Bucket == "" || c.s3AccessKeyID == "" || c.s3SecretAccessKey == "" {
-			return errors.New("S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must be set when STORAGE_BACKEND=s3")
-		}
-		if u, err := url.Parse(c.s3Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("S3_ENDPOINT must be an http:// or https:// URL, got %q", c.s3Endpoint)
-		}
-		seen := map[string]bool{}
-		for _, b := range append(c.S3Buckets(), c.S3ReadOnlyBuckets()...) {
-			if !bucketName.MatchString(b) {
-				return fmt.Errorf("S3_BUCKET and S3_READONLY_BUCKETS: %q isn't a valid bucket name", b)
-			}
-			if seen[b] {
-				return fmt.Errorf("S3_BUCKET and S3_READONLY_BUCKETS: bucket %q is listed twice", b)
-			}
-			seen[b] = true
-		}
-	default:
-		return fmt.Errorf("STORAGE_BACKEND must be local or s3, got %q", c.storageBackend)
+	if err := c.validateStorage(); err != nil {
+		return err
 	}
 	if c.maxFileSize <= 0 || c.libraryQuota < 0 || c.userQuota < 0 {
 		return errors.New("MAX_FILE_SIZE must be positive, and LIBRARY_QUOTA and USER_QUOTA must not be negative")
@@ -469,6 +496,65 @@ func (c Config) ValidateForServer() error {
 	}
 	if c.pushInterval <= 0 || c.pushPollInterval <= 0 {
 		return errors.New("PUSH_INTERVAL and PUSH_POLL_INTERVAL must be positive")
+	}
+	return nil
+}
+
+// ValidateForIndexer rejects configurations the indexer must not run
+// with: it needs the database, content storage and its own settings.
+func (c Config) ValidateForIndexer() error {
+	if _, err := ParseLogLevel(c.logLevel); err != nil {
+		return err
+	}
+	if f := strings.ToLower(c.logFormat); f != "text" && f != "json" {
+		return fmt.Errorf("LOG_FORMAT must be text or json, got %q", c.logFormat)
+	}
+	if err := c.validateStorage(); err != nil {
+		return err
+	}
+	if c.indexWorkers < 1 || c.indexWorkers > 64 {
+		return errors.New("INDEX_WORKERS must be between 1 and 64")
+	}
+	if c.indexPollInterval <= 0 || c.indexSweepInterval <= 0 || c.indexTimeout <= 0 {
+		return errors.New("INDEX_POLL_INTERVAL, INDEX_SWEEP_INTERVAL and INDEX_TIMEOUT must be positive")
+	}
+	if c.indexMaxFileSize <= 0 {
+		return errors.New("INDEX_MAX_FILE_SIZE must be positive")
+	}
+	// A tsvector holds at most 1 MB; the indexer shortens text that makes
+	// a longer one, but past a few MB that's only work.
+	if c.indexMaxText < 1<<10 || c.indexMaxText > MaxIndexText {
+		return fmt.Errorf("INDEX_MAX_TEXT must be between 1KiB and %dMiB", MaxIndexText>>20)
+	}
+	return nil
+}
+
+// validateStorage checks the content storage settings.
+func (c Config) validateStorage() error {
+	switch c.storageBackend {
+	case "local":
+		if c.storageDir == "" {
+			return errors.New("STORAGE_DIR must be set when STORAGE_BACKEND=local")
+		}
+	case "s3":
+		if c.s3Endpoint == "" || c.s3Bucket == "" || c.s3AccessKeyID == "" || c.s3SecretAccessKey == "" {
+			return errors.New("S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must be set when STORAGE_BACKEND=s3")
+		}
+		if u, err := url.Parse(c.s3Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("S3_ENDPOINT must be an http:// or https:// URL, got %q", c.s3Endpoint)
+		}
+		seen := map[string]bool{}
+		for _, b := range append(c.S3Buckets(), c.S3ReadOnlyBuckets()...) {
+			if !bucketName.MatchString(b) {
+				return fmt.Errorf("S3_BUCKET and S3_READONLY_BUCKETS: %q isn't a valid bucket name", b)
+			}
+			if seen[b] {
+				return fmt.Errorf("S3_BUCKET and S3_READONLY_BUCKETS: bucket %q is listed twice", b)
+			}
+			seen[b] = true
+		}
+	default:
+		return fmt.Errorf("STORAGE_BACKEND must be local or s3, got %q", c.storageBackend)
 	}
 	return nil
 }

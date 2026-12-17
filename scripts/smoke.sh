@@ -15,6 +15,11 @@
 # A server whose sign-up is by invitation (the default) needs them: the
 # test's accounts are invited.
 #
+# With SMOKE_INDEXER=true, it also checks search inside files: set it where
+# an indexer with pdftotext reads this server's content (docker compose
+# runs one). SMOKE_INDEXER=text skips the PDF, for an indexer without
+# pdftotext. It waits up to a minute for the indexer.
+#
 # On a server with email, it reads what the server sent from Mailpit
 # (SMOKE_MAILPIT_URL, e.g. http://localhost:8025, with docker compose
 # --profile mail) or from the server's MAIL_DIR (SMOKE_MAIL_DIR). Without
@@ -412,6 +417,60 @@ found=$(call GET "/search?tag=smoke&type=text&library_id=$library_id" 200 "" "$a
 found=$(call GET "/search?q=smo&type=folder" 200 "" "$access")
 [[ $(jq -r '.results[0].directory.id' <<<"$found") == "$dir_id" ]] || fail "searching for a folder: $found"
 call GET "/search?q=he" 400 "" "$access" > /dev/null
+
+# Search inside files (§20.3): a text file and a PDF, once the indexer has
+# read them, with a snippet of the text.
+# make_pdf TEXT OUT: a one-page PDF showing TEXT.
+make_pdf() {
+  local text=$1 out=$2 stream i o offsets=()
+  stream="BT /F1 24 Tf 72 720 Td ($text) Tj ET"
+  local objs=(
+    "<< /Type /Catalog /Pages 2 0 R >>"
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"
+    "<< /Length ${#stream} >>"$'\n'"stream"$'\n'"$stream"$'\n'"endstream"
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  )
+  printf '%%PDF-1.4\n' > "$out"
+  for i in "${!objs[@]}"; do
+    offsets+=("$(($(wc -c < "$out")))")
+    printf '%d 0 obj\n%s\nendobj\n' $((i + 1)) "${objs[$i]}" >> "$out"
+  done
+  local xref=$(($(wc -c < "$out")))
+  {
+    printf 'xref\n0 %d\n0000000000 65535 f \n' $((${#objs[@]} + 1))
+    for o in "${offsets[@]}"; do printf '%010d 00000 n \n' "$o"; done
+    printf 'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' $((${#objs[@]} + 1)) "$xref"
+  } >> "$out"
+}
+if [[ ${SMOKE_INDEXER:-} == true || ${SMOKE_INDEXER:-} == text ]]; then
+  word="smk$(date +%s)$RANDOM"
+  printf 'Minutes: the %s review is on Thursday.\n' "$word" > "$WORK/minutes"
+  make_pdf "A letter about the $word plan" "$WORK/letter"
+  files=(minutes:minutes.txt) want='["minutes.txt content"]'
+  if [[ $SMOKE_INDEXER == true ]]; then files+=(letter:letter.pdf) want='["letter.pdf content","minutes.txt content"]'; fi
+  for f in "${files[@]}"; do
+    upload "$WORK/${f%%:*}" 201 > /dev/null
+    call POST "$lib/files" 201 "{\"id\":\"$(new_id)\",\"parent_id\":\"$dir_id\",\"name\":\"${f#*:}\",\"version\":{\"id\":\"$(new_id)\",\"size\":$(($(wc -c < "$WORK/${f%%:*}"))),\"content_hash\":\"$(sha "$WORK/${f%%:*}")\",\"mtime\":\"$now\"}}" "$access" > /dev/null
+  done
+  for _ in $(seq 1 60); do
+    found=$(call GET "/search?q=$word" 200 "" "$access")
+    [[ $(jq '.results | length' <<<"$found") == "${#files[@]}" ]] && break
+    sleep 1
+  done
+  [[ $(jq -c '[.results[] | "\(.file.name) \(.match)"] | sort' <<<"$found") == "$want" ]] \
+    || fail "searching inside files (is an indexer running, with pdftotext unless SMOKE_INDEXER=text?): $found"
+  [[ $(jq -r '.results[] | select(.file.name == "minutes.txt") | .snippet' <<<"$found") == "Minutes: the $word review is on Thursday." ]] \
+    || fail "unexpected snippet: $found"
+  if [[ $SMOKE_INDEXER == true ]]; then
+    [[ $(jq -r '.results[] | select(.file.name == "letter.pdf") | .snippet' <<<"$found") == "A letter about the $word plan" ]] \
+      || fail "unexpected snippet of the PDF: $found"
+  fi
+  found=$(call GET "/search?q=${word:0:8}+thursday&content=false" 200 "" "$access")
+  [[ $(jq '.results | length' <<<"$found") == 0 ]] || fail "content=false still searched inside files: $found"
+else
+  echo "content search checks skipped: set SMOKE_INDEXER=true (or text) where an indexer reads this server's content"
+fi
 
 # Share a new library with a second account as a reader (§16).
 email2="smoke2-$(date +%s)-$RANDOM@example.com"

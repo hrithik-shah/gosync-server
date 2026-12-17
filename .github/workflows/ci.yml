@@ -51,6 +51,9 @@ jobs:
         run: go vet ./...
       - name: build
         run: go build ./...
+      # So the indexer's PDF tests run rather than skip.
+      - name: pdftotext
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends poppler-utils
       - name: test
         run: go test -race ./...
 
@@ -108,8 +111,11 @@ jobs:
           echo "SMOKE_ADMIN_EMAIL=ci-admin@example.com" >> "$GITHUB_ENV"
           echo "SMOKE_ADMIN_PASSWORD=$password" >> "$GITHUB_ENV"
 
+      # The stack runs an indexer, so search inside files is checked too.
       - name: smoke test
         run: scripts/smoke.sh
+        env:
+          SMOKE_INDEXER: "true"
 
       - name: logs on failure
         if: failure()

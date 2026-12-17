@@ -42,6 +42,14 @@ var Defaults = Config{
 	pushInterval:     5 * time.Second,
 	pushPollInterval: time.Second,
 
+	indexWorkers:       2,
+	indexPollInterval:  2 * time.Second,
+	indexSweepInterval: time.Hour,
+	indexMaxFileSize:   100 << 20, // 100 MiB
+	indexMaxText:       1 << 20,   // 1 MiB
+	indexTimeout:       2 * time.Minute,
+	indexPDFToText:     "pdftotext",
+
 	postgresHost:    "localhost",
 	postgresPort:    "5432",
 	postgresUser:    "postgres",

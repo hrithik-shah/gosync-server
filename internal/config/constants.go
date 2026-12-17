@@ -72,6 +72,12 @@ const (
 	MaxSearchQueryBytes = 200
 	MaxSearchTags       = 10
 	MaxSearchResults    = 1000
+	// Files whose text matches are ranked by relevance only up to this
+	// many; more come by name.
+	MaxRankedContent = 1000
+
+	// The most text INDEX_MAX_TEXT may keep of one file.
+	MaxIndexText = 8 << 20
 
 	// MaxMissingBatch caps the hashes in one POST /blobs/missing.
 	MaxMissingBatch = 1000

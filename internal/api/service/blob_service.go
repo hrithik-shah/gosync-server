@@ -323,6 +323,41 @@ func (s *BlobService) VersionChunks(ctx context.Context, libraryID, fileID, vers
 	return out, nil
 }
 
+// ContentByHash finds stored content by its hash, for the indexer
+// (PROTOCOL.md §20.3): the newest version with that content whose chunks
+// are still stored, and its file's name. ok is false when none is.
+func (s *BlobService) ContentByHash(ctx context.Context, hash string) (c Content, ok bool, err error) {
+	db := s.db.WithContext(ctx)
+	var rows []versionRow
+	var ids []uuid.UUID
+	if err := db.Raw(`
+		SELECT v.id FROM file_versions v
+		WHERE v.content_hash = ? AND v.squashed_at IS NULL
+		  AND EXISTS (SELECT 1 FROM version_chunks vc WHERE vc.version_id = v.id)
+		ORDER BY v.created_at DESC LIMIT 1`, hash).Scan(&ids).Error; err != nil {
+		return Content{}, false, err
+	}
+	if len(ids) == 0 {
+		return Content{}, false, nil
+	}
+	if err := db.Raw(`
+		SELECT v.size, v.content_hash, f.name FROM file_versions v JOIN files f ON f.id = v.file_id
+		WHERE v.id = ?`, ids[0]).Scan(&rows).Error; err != nil || len(rows) == 0 {
+		return Content{}, false, err
+	}
+	var chunks []Chunk
+	if err := db.Raw(`
+		SELECT b.storage_key AS key, vc.start, vc.size
+		FROM version_chunks vc JOIN blobs b ON b.hash = vc.chunk_hash
+		WHERE vc.version_id = ? ORDER BY vc.idx`, ids[0]).Scan(&chunks).Error; err != nil {
+		return Content{}, false, err
+	}
+	if len(chunks) == 0 {
+		return Content{}, false, nil
+	}
+	return Content{VersionID: ids[0], Hash: hash, Size: rows[0].Size, Name: rows[0].Name, Chunks: chunks}, true, nil
+}
+
 // LibraryBlob looks up one piece of content the library holds, for
 // GET /blobs/{hash}. Holding it means having uploaded it (§10.2), and
 // content a version uses stays held, so readers can fetch every chunk of

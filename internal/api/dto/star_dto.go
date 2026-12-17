@@ -37,6 +37,11 @@ type SearchResult struct {
 	Directory *Directory  `json:"directory,omitempty"`
 	File      *File       `json:"file,omitempty"`
 	Path      []PathEntry `json:"path"`
+	// Match is "content" when the words searched for are in the file's
+	// text and not all in its name, with Snippet the text around them;
+	// otherwise "name".
+	Match   string  `json:"match"`
+	Snippet *string `json:"snippet,omitempty"`
 }
 
 type SearchPage struct {
@@ -52,6 +57,7 @@ type SearchInput struct {
 	Type      string // a file type, "folder", or ""
 	Extension string
 	LibraryID *uuid.UUID
+	NamesOnly bool // don't look inside files
 	Cursor    string
 	Limit     int
 }

@@ -1667,18 +1667,22 @@ paths:
     get:
       tags: [search]
       operationId: search
-      summary: Find directories and files by name, tag and type
+      summary: Find directories and files by name, tag, type and text
       description: |
         Live directories and files in the libraries the caller is a member of (PROTOCOL.md §20).
         Give at least one of `q`, `tag`, `type` and `ext`; an item must match all of them.
         Results come best match first: an exact name, then names that start with `q`, then
         by how closely a part of the name matches; otherwise by name, without regard to case.
+        Then files whose text has the words of `q` though their name doesn't (`match:
+        content`), most relevant first, if an indexer has read them (PROTOCOL.md §20.3).
       parameters:
         - name: q
           in: query
           description: |
             Words that must each appear somewhere in the name, without regard to case. At
-            least one word needs 3 characters or more. `%` and `_` match themselves.
+            least one word needs 3 characters or more. `%` and `_` match themselves. In a
+            file's text, each word must start a word (one of fewer than 3 characters must be
+            a whole word).
           schema: { type: string, maxLength: 200 }
         - name: tag
           in: query
@@ -1701,6 +1705,10 @@ paths:
           required: false
           description: Only this library.
           schema: { $ref: '#/components/schemas/UUID' }
+        - name: content
+          in: query
+          description: '`false` searches names only, not files'' text.'
+          schema: { type: boolean, default: true }
         - $ref: '#/components/parameters/Cursor'
         - name: limit
           in: query
@@ -2785,7 +2793,7 @@ components:
       description: Exactly one of `directory` / `file` is set, matching `type`.
     SearchResult:
       type: object
-      required: [library_id, type, path]
+      required: [library_id, type, path, match]
       properties:
         library_id: { $ref: '#/components/schemas/UUID' }
         type: { type: string, enum: [directory, file] }
@@ -2795,6 +2803,17 @@ components:
           type: array
           items: { $ref: '#/components/schemas/PathEntry' }
           description: The directories from the library's root down to the item's parent. The root comes first, with an empty name.
+        match:
+          type: string
+          enum: [name, content]
+          description: |
+            `content`: a file whose text has the words of `q`, which its name doesn't all
+            have. `name`: anything else.
+        snippet:
+          type: string
+          description: |
+            With `match: content`, some of the file's text around the first of the words, on
+            one line, at most about 250 characters. `…` marks where it was cut.
       description: Exactly one of `directory` / `file` is set, matching `type`.
     SearchPage:
       type: object
