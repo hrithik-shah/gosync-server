@@ -23,6 +23,7 @@ type Library struct {
 	FileCount   int64
 	Owner       UserSummary // the earliest owner
 	MemberCount int64
+	Tags        []string // in the order they were added; never nil
 	CreatedAt   time.Time
 }
 

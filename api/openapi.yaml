@@ -54,6 +54,10 @@ tags:
   - name: sync
   - name: stars
     description: Each user's own starred files and directories (PROTOCOL.md §12)
+  - name: tags
+    description: Tags on libraries, directories and files, seen by every member (PROTOCOL.md §19)
+  - name: search
+    description: Finding directories and files by name, tag and file type (PROTOCOL.md §20)
   - name: account
     description: The caller's own account (PROTOCOL.md §18.1)
   - name: admin
@@ -1659,6 +1663,57 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /search:
+    get:
+      tags: [search]
+      operationId: search
+      summary: Find directories and files by name, tag and type
+      description: |
+        Live directories and files in the libraries the caller is a member of (PROTOCOL.md §20).
+        Give at least one of `q`, `tag`, `type` and `ext`; an item must match all of them.
+        Results come best match first: an exact name, then names that start with `q`, then
+        by how closely a part of the name matches; otherwise by name, without regard to case.
+      parameters:
+        - name: q
+          in: query
+          description: |
+            Words that must each appear somewhere in the name, without regard to case. At
+            least one word needs 3 characters or more. `%` and `_` match themselves.
+          schema: { type: string, maxLength: 200 }
+        - name: tag
+          in: query
+          description: Tags the item must all have, matched without regard to case. Repeat for more.
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 10
+            items: { $ref: '#/components/schemas/Tag' }
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/FileType' }
+        - name: ext
+          in: query
+          description: A file extension, such as `psd` (a leading `.` is ignored). Files only.
+          schema: { type: string, minLength: 1, maxLength: 33 }
+        - name: library_id
+          in: query
+          required: false
+          description: Only this library.
+          schema: { $ref: '#/components/schemas/UUID' }
+        - $ref: '#/components/parameters/Cursor'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /libraries/{library_id}/directories/{directory_id}/star:
     parameters:
       - $ref: '#/components/parameters/LibraryId'
@@ -1708,6 +1763,119 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── tags ─────────────────────────────
+  /libraries/{library_id}/tags:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    patch:
+      tags: [tags]
+      operationId: changeLibraryTags
+      summary: Change the library's own tags (owners)
+      description: |
+        Removes, then adds, tags on the library itself (PROTOCOL.md §19). Every member
+        sees them in `Library.tags`. Emits no event and needs no `X-Device-ID`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TagChangeRequest' }
+      responses:
+        '200':
+          description: The library with its tags
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Library' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /libraries/{library_id}/item-tags:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+    get:
+      tags: [tags]
+      operationId: listItemTags
+      summary: The tags used on the library's directories and files
+      description: |
+        Every tag on a live directory or file in the library, with how many items have it:
+        most used first, then by name. For suggesting tags as people type.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ItemTagsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /libraries/{library_id}/directories/{directory_id}/tags:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/DirectoryId'
+    patch:
+      tags: [tags]
+      operationId: changeDirectoryTags
+      summary: Change a directory's tags
+      description: |
+        Removes, then adds, tags (PROTOCOL.md §19). Emits `dir_untagged` for the tags
+        removed, then `dir_tagged` for the tags added; a request that changes nothing emits
+        nothing and returns the directory's `updated_seq`. Tags change no Merkle hash and
+        no `updated_seq`. Not allowed on a deleted directory (`409 directory_deleted`) or
+        the root (`400 invalid_target`: tag the library instead).
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TagChangeRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectoryMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /libraries/{library_id}/files/{file_id}/tags:
+    parameters:
+      - $ref: '#/components/parameters/LibraryId'
+      - $ref: '#/components/parameters/FileId'
+    patch:
+      tags: [tags]
+      operationId: changeFileTags
+      summary: Change a file's tags
+      description: |
+        Removes, then adds, tags (PROTOCOL.md §19). Emits `file_untagged` for the tags
+        removed, then `file_tagged` for the tags added; a request that changes nothing emits
+        nothing and returns the file's `updated_seq`. Tags change no Merkle hash and no
+        `updated_seq`, and create no version. Not allowed on a deleted file
+        (`409 file_deleted`).
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TagChangeRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileMutation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   # ───────────────────────────── sync ─────────────────────────────
   /libraries/{library_id}/sync/plan:
@@ -1934,7 +2102,7 @@ components:
 
   responses:
     BadRequest:
-      description: '`invalid_request` (with `details.field` and `details.rule` when one field is at fault), `invalid_name`, `invalid_target`, `invalid_parent`, `missing_device_id`, `content_mismatch` (uploaded bytes don''t match the hash; `details`: `{actual_hash, actual_size}`)'
+      description: '`invalid_request` (with `details.field` and `details.rule` when one field is at fault), `invalid_name`, `invalid_tag` (with `details.field` and `details.rule`), `invalid_target`, `invalid_parent`, `missing_device_id`, `content_mismatch` (uploaded bytes don''t match the hash; `details`: `{actual_hash, actual_size}`)'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -2218,7 +2386,7 @@ components:
     # libraries
     Library:
       type: object
-      required: [id, name, root_directory_id, role, head_seq, min_retained_seq, root_hash, bytes_used, quota_bytes, size, file_count, owner, member_count, created_at]
+      required: [id, name, root_directory_id, role, head_seq, min_retained_seq, root_hash, bytes_used, quota_bytes, size, file_count, owner, member_count, tags, created_at]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         name: { type: string }
@@ -2257,6 +2425,10 @@ components:
           format: int64
           minimum: 1
           description: How many users can use the library, the caller included.
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/Tag' }
+          description: The library's own tags, in the order they were added (PROTOCOL.md §19). Owners change them.
         created_at: { type: string, format: date-time }
     LibraryNameRequest:
       type: object
@@ -2486,7 +2658,7 @@ components:
     # directories
     Directory:
       type: object
-      required: [id, library_id, parent_id, name, merkle_hash, created_at, updated_seq, deleted_at]
+      required: [id, library_id, parent_id, name, merkle_hash, tags, created_at, updated_seq, deleted_at]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         library_id: { $ref: '#/components/schemas/UUID' }
@@ -2512,6 +2684,10 @@ components:
           format: int64
           minimum: 0
           description: Number of live files below this directory, at any depth. Present with `size`.
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/Tag' }
+          description: In the order they were added (PROTOCOL.md §19). Not part of `merkle_hash`.
         created_at: { type: string, format: date-time }
         updated_seq: { $ref: '#/components/schemas/Seq' }
         deleted_at: { type: string, format: date-time, nullable: true }
@@ -2528,6 +2704,45 @@ components:
       properties:
         name: { $ref: '#/components/schemas/Name' }
         parent_id: { $ref: '#/components/schemas/UUID' }
+    Tag:
+      type: string
+      minLength: 1
+      description: |
+        1–64 bytes of UTF-8 with no commas or control characters. The server trims
+        tags and puts them in NFC. Tags are matched without regard to case.
+    TagChangeRequest:
+      type: object
+      minProperties: 1
+      properties:
+        add:
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/Tag' }
+          description: |
+            Tags to add after removing. One the item already has, in any case, is skipped. A
+            tag new to a directory or file takes the spelling the library already uses.
+        remove:
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/Tag' }
+          description: Tags to remove. One the item doesn't have is skipped.
+    TagUsage:
+      type: object
+      required: [name, count]
+      properties:
+        name: { $ref: '#/components/schemas/Tag' }
+        count:
+          type: integer
+          format: int64
+          minimum: 1
+          description: How many live directories and files have the tag.
+    ItemTagsResponse:
+      type: object
+      required: [tags]
+      properties:
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/TagUsage' }
     RestoreRequest:
       type: object
       properties:
@@ -2568,6 +2783,36 @@ components:
             parent. The root comes first, with an empty name. Empty for the root itself.
         starred_at: { type: string, format: date-time }
       description: Exactly one of `directory` / `file` is set, matching `type`.
+    SearchResult:
+      type: object
+      required: [library_id, type, path]
+      properties:
+        library_id: { $ref: '#/components/schemas/UUID' }
+        type: { type: string, enum: [directory, file] }
+        directory: { $ref: '#/components/schemas/Directory' }
+        file: { $ref: '#/components/schemas/File' }
+        path:
+          type: array
+          items: { $ref: '#/components/schemas/PathEntry' }
+          description: The directories from the library's root down to the item's parent. The root comes first, with an empty name.
+      description: Exactly one of `directory` / `file` is set, matching `type`.
+    SearchPage:
+      type: object
+      required: [results, next_cursor]
+      properties:
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/SearchResult' }
+        next_cursor:
+          type: string
+          nullable: true
+          description: Opaque. `null` when there are no more results, or after the first 1000.
+    FileType:
+      type: string
+      enum: [folder, document, pdf, spreadsheet, presentation, image, video, audio, archive, text, code]
+      description: |
+        `folder` finds directories only. The others find files by extension, as listed in
+        PROTOCOL.md §20.
     PathEntry:
       type: object
       required: [id, name]
@@ -2669,7 +2914,7 @@ components:
         size: { type: integer, format: int64, minimum: 0 }
     File:
       type: object
-      required: [id, library_id, parent_id, name, heads, conflict, merkle_hash, created_at, updated_seq, deleted_at]
+      required: [id, library_id, parent_id, name, heads, conflict, merkle_hash, tags, created_at, updated_seq, deleted_at]
       properties:
         id: { $ref: '#/components/schemas/UUID' }
         library_id: { $ref: '#/components/schemas/UUID' }
@@ -2684,6 +2929,10 @@ components:
           type: boolean
           description: '`true` when `heads` has more than one entry.'
         merkle_hash: { $ref: '#/components/schemas/Hash' }
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/Tag' }
+          description: In the order they were added (PROTOCOL.md §19). Not part of `merkle_hash`.
         created_at: { type: string, format: date-time }
         updated_seq: { $ref: '#/components/schemas/Seq' }
         deleted_at: { type: string, format: date-time, nullable: true }
@@ -2793,6 +3042,10 @@ components:
                 - file_deleted
                 - file_restored
                 - version_created
+                - dir_tagged
+                - dir_untagged
+                - file_tagged
+                - file_untagged
             - type: string
           description: |
             Clients must ignore event types they don't recognize (and then
@@ -2820,6 +3073,8 @@ components:
             - $ref: '#/components/schemas/FileDeletedPayload'
             - $ref: '#/components/schemas/FileRestoredPayload'
             - $ref: '#/components/schemas/VersionCreatedPayload'
+            - $ref: '#/components/schemas/DirTagsPayload'
+            - $ref: '#/components/schemas/FileTagsPayload'
             - type: object
               additionalProperties: true
 
@@ -2857,6 +3112,26 @@ components:
         parent_id: { $ref: '#/components/schemas/UUID' }
         name: { type: string }
       description: The subtree is not inlined; fetch it with `POST /sync/tree` starting at `dir_id`.
+    DirTagsPayload:
+      type: object
+      required: [dir_id, tags]
+      description: For `dir_tagged`, the tags added; for `dir_untagged`, the tags removed.
+      properties:
+        dir_id: { $ref: '#/components/schemas/UUID' }
+        tags:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Tag' }
+    FileTagsPayload:
+      type: object
+      required: [file_id, tags]
+      description: For `file_tagged`, the tags added; for `file_untagged`, the tags removed.
+      properties:
+        file_id: { $ref: '#/components/schemas/UUID' }
+        tags:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Tag' }
     FileCreatedPayload:
       type: object
       required: [file_id, parent_id, name, version]
@@ -2986,6 +3261,14 @@ components:
           type: integer
           description: Most hashes per `POST /blobs/missing`.
           example: 1000
+        max_tag_bytes:
+          type: integer
+          description: Longest tag, in bytes (PROTOCOL.md §19).
+          example: 64
+        max_tags:
+          type: integer
+          description: Most tags on one library, directory or file, and in one change.
+          example: 32
         chunk_scheme:
           type: string
           description: The chunking every client must use (PROTOCOL.md §13.1).

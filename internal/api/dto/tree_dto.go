@@ -37,8 +37,10 @@ type Directory struct {
 	// Size and FileCount total the live files below the directory, at
 	// any depth (PROTOCOL.md §17). In an event's payload they are the
 	// totals when the event happened.
-	Size       int64      `json:"size"`
-	FileCount  int64      `json:"file_count"`
+	Size      int64 `json:"size"`
+	FileCount int64 `json:"file_count"`
+	// Tags in the order they were added (PROTOCOL.md §19). Never nil.
+	Tags       []string   `json:"tags"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedSeq int64      `json:"updated_seq"`
 	DeletedAt  *time.Time `json:"deleted_at"`
@@ -53,6 +55,7 @@ type File struct {
 	Heads      []Version  `json:"heads"`
 	Conflict   bool       `json:"conflict"`
 	MerkleHash string     `json:"merkle_hash"`
+	Tags       []string   `json:"tags"` // in the order they were added; never nil
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedSeq int64      `json:"updated_seq"`
 	DeletedAt  *time.Time `json:"deleted_at"`
@@ -111,6 +114,18 @@ type UpdateItemInput struct {
 }
 
 // RestoreInput optionally restores to a different place.
+// TagChange removes and adds tags (PROTOCOL.md §19).
+type TagChange struct {
+	Add, Remove []string
+}
+
+// TagUsage is one tag used in a library and how many live items have
+// it.
+type TagUsage struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+}
+
 type RestoreInput struct {
 	ParentID *uuid.UUID
 	Name     *string
@@ -227,6 +242,13 @@ type DirRestoredPayload struct {
 	Name     string    `json:"name"`
 }
 
+// DirTagsPayload is dir_tagged's and dir_untagged's: the tags added or
+// removed.
+type DirTagsPayload struct {
+	DirID uuid.UUID `json:"dir_id"`
+	Tags  []string  `json:"tags"`
+}
+
 type FileCreatedPayload struct {
 	FileID   uuid.UUID `json:"file_id"`
 	ParentID uuid.UUID `json:"parent_id"`
@@ -248,6 +270,12 @@ type FileMovedPayload struct {
 
 type FileDeletedPayload struct {
 	FileID uuid.UUID `json:"file_id"`
+}
+
+// FileTagsPayload is file_tagged's and file_untagged's.
+type FileTagsPayload struct {
+	FileID uuid.UUID `json:"file_id"`
+	Tags   []string  `json:"tags"`
 }
 
 type FileRestoredPayload struct {

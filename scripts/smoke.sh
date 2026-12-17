@@ -4,9 +4,9 @@
 # download (including a 20 MiB file), a sync round trip (folder, file, new
 # version, sync plan, events, tree), and the browser features: cookie
 # sessions and download links, chunked versions, push tokens, folder sizes,
-# shared libraries, accounts and, given an admin, administration and
-# invitations; on a server with email, signing up by email and sign-in
-# codes.
+# tags, search, shared libraries, accounts and, given an admin,
+# administration and invitations; on a server with email, signing up by
+# email and sign-in codes.
 #
 #   scripts/smoke.sh [base-url]     (default: http://localhost:${APP_PORT:-8080})
 #
@@ -385,6 +385,34 @@ want_size=$(jq '[.entries[] | if .type == "file" then (.file.heads | max_by(.seq
 info=$(call GET "$lib" 200 "" "$access")
 (( $(jq .size <<<"$info") >= want_size && $(jq .file_count <<<"$info") > 0 )) || fail "library size missing: $info"
 
+# Tags (§19): tagging emits file_tagged and leaves the Merkle hash alone. A
+# new tag takes the library's spelling, and the library suggests the tags
+# in use.
+tagged=$(call PATCH "$lib/files/$file_id/tags" 200 '{"add":["Smoke"," smoke ","Q3"]}' "$access")
+[[ $(jq -c .file.tags <<<"$tagged") == '["Smoke","Q3"]' ]] || fail "unexpected file tags: $tagged"
+events=$(call GET "$lib/sync/events?after=$(jq .head_seq <<<"$info")" 200 "" "$access")
+[[ $(jq -r '[.events[].type] | join(",")' <<<"$events") == file_tagged ]] || fail "tagging didn't emit file_tagged: $events"
+after=$(call GET "$lib" 200 "" "$access")
+[[ $(jq -r .root_hash <<<"$after") == "$(jq -r .root_hash <<<"$info")" ]] || fail "tagging changed the root hash"
+tagged=$(call PATCH "$lib/directories/$dir_id/tags" 200 '{"add":["smoke"]}' "$access")
+[[ $(jq -c .directory.tags <<<"$tagged") == '["Smoke"]' ]] || fail "a new tag didn't take the library's spelling: $tagged"
+in_use=$(call GET "$lib/item-tags" 200 "" "$access")
+[[ $(jq -c '.tags[0]' <<<"$in_use") == '{"name":"Smoke","count":2}' ]] || fail "unexpected tags in use: $in_use"
+tagged=$(call PATCH "$lib/files/$file_id/tags" 200 '{"remove":["q3"]}' "$access")
+[[ $(jq -c .file.tags <<<"$tagged") == '["Smoke"]' ]] || fail "removing a tag: $tagged"
+
+# Search (§20): by name, by tag and type, with where each item is. A word
+# of under 3 characters can't use the name index, so it's refused.
+found=$(call GET "/search?q=HELLO" 200 "" "$access")
+[[ $(jq -c '[.results[] | "\(.type) \([.path[].name] | join("/"))/\(.file.name)"]' <<<"$found") == '["file /Smoke/hello.txt"]' ]] \
+  || fail "searching by name: $found"
+found=$(call GET "/search?tag=smoke&type=text&library_id=$library_id" 200 "" "$access")
+[[ $(jq -r '.results[0].file.id' <<<"$found") == "$file_id" && $(jq '.results | length' <<<"$found") == 1 ]] \
+  || fail "searching by tag and type: $found"
+found=$(call GET "/search?q=smo&type=folder" 200 "" "$access")
+[[ $(jq -r '.results[0].directory.id' <<<"$found") == "$dir_id" ]] || fail "searching for a folder: $found"
+call GET "/search?q=he" 400 "" "$access" > /dev/null
+
 # Share a new library with a second account as a reader (§16).
 email2="smoke2-$(date +%s)-$RANDOM@example.com"
 DEVICE= new_account "$email2" "Smoke Reader" > /dev/null
@@ -393,9 +421,13 @@ shared=$(DEVICE= call POST /libraries 201 '{"name":"Smoke shared"}' "$access")
 shared_id=$(jq -r .id <<<"$shared")
 shared_root=$(jq -r .root_directory_id <<<"$shared")
 DEVICE= call POST "/libraries/$shared_id/members" 201 "{\"email\":\"$email2\",\"role\":\"reader\"}" "$access" > /dev/null
+DEVICE= call PATCH "/libraries/$shared_id/tags" 200 '{"add":["Family"]}' "$access" > /dev/null
 seen=$(DEVICE= call GET /libraries 200 "" "$access2")
-[[ $(jq -r --arg id "$shared_id" '.libraries[] | select(.id == $id) | .role' <<<"$seen") == reader ]] \
-  || fail "the reader doesn't see the shared library: $seen"
+[[ $(jq -r --arg id "$shared_id" '.libraries[] | select(.id == $id) | "\(.role) \(.tags | join(","))"' <<<"$seen") == "reader Family" ]] \
+  || fail "the reader doesn't see the shared library and its tags: $seen"
+DEVICE= call PATCH "/libraries/$shared_id/tags" 403 '{"add":["Mine"]}' "$access2" > /dev/null
+found=$(DEVICE= call GET "/search?q=hello" 200 "" "$access2")
+[[ $(jq '.results | length' <<<"$found") == 0 ]] || fail "search found another account's file: $found"
 DEVICE= call POST "/libraries/$shared_id/directories" 403 \
   "{\"id\":\"$(new_id)\",\"parent_id\":\"$shared_root\",\"name\":\"nope\"}" "$access2" > /dev/null
 members=$(DEVICE= call GET "/libraries/$shared_id/members" 200 "" "$access2")
@@ -456,11 +488,13 @@ if [[ -n $admin ]]; then
 fi
 
 # ── Email (PROTOCOL.md §18.5–18.6) ──
-if [[ $email_on != true ]]; then
+if [[ $open != true ]]; then
+  # Closed sign-up answers first, with email or without.
+  [[ $(jq -r .code <<<"$(call POST /auth/signup 403 '{"email":"walk-in@example.com"}')") == registration_closed ]] \
+    || fail "sign-up by email on a server whose sign-up is closed"
+elif [[ $email_on != true ]]; then
   [[ $(jq -r .code <<<"$(call POST /auth/signup 409 '{"email":"walk-in@example.com"}')") == email_disabled ]] \
     || fail "sign-up by email on a server without email"
-elif [[ $open != true ]]; then
-  call POST /auth/signup 403 '{"email":"walk-in@example.com"}' > /dev/null
 elif ! have_mail; then
   call POST /auth/signup 202 "{\"email\":\"smoke-walk-in-$RANDOM@example.com\"}" > /dev/null
   echo "email checks skipped: set SMOKE_MAILPIT_URL or SMOKE_MAIL_DIR to read the server's email"

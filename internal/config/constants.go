@@ -53,6 +53,10 @@ const (
 	MaxVersionParents = 32
 	// MaxNameBytes caps a file or directory name (PROTOCOL.md §1).
 	MaxNameBytes = 255
+	// MaxTagBytes caps one tag, and MaxTags the tags on one library,
+	// directory or file (PROTOCOL.md §19).
+	MaxTagBytes = 64
+	MaxTags     = 32
 
 	DefaultChildrenPage = 200
 	MaxChildrenPage     = 1000
@@ -60,6 +64,14 @@ const (
 	MaxVersionPage      = 500
 	DefaultStarsPage    = 200
 	MaxStarsPage        = 1000
+	DefaultSearchPage   = 50
+	MaxSearchPage       = 200
+
+	// Search (PROTOCOL.md §20): the longest query, the most tags it can
+	// filter by, and how far it pages.
+	MaxSearchQueryBytes = 200
+	MaxSearchTags       = 10
+	MaxSearchResults    = 1000
 
 	// MaxMissingBatch caps the hashes in one POST /blobs/missing.
 	MaxMissingBatch = 1000

@@ -146,8 +146,12 @@ func (s *StarService) List(ctx context.Context, userID uuid.UUID, libraryID *uui
 		if err := db.Raw(`SELECT * FROM directories WHERE id IN ?`, dirIDs).Scan(&ds).Error; err != nil {
 			return dto.StarPage{}, apperror.Internal("failed to load directories", err)
 		}
-		for i := range ds {
-			dirs[ds[i].ID] = toDirectoryDTO(&ds[i])
+		converted, err := directoriesToDTO(db, ds)
+		if err != nil {
+			return dto.StarPage{}, apperror.Internal("failed to load directories", err)
+		}
+		for _, d := range converted {
+			dirs[d.ID] = d
 		}
 	}
 	files := map[uuid.UUID]dto.File{}

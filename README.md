@@ -23,6 +23,12 @@ quickly, and stores each file's full version history, conflicts included.
 - **Sharing:** a user can have several libraries and share each one with
   other accounts as a reader, a writer or another owner. Every folder
   carries its size and file count, kept current with each change.
+- **Tags:** libraries, folders and files carry tags that every member
+  sees. Changes to folder and file tags are events, so they sync like
+  renames, and the server suggests the tags a library already uses.
+- **Search:** find folders and files across your libraries by name, tag
+  and file type. Postgres's trigram indexes keep name searches fast, so
+  nothing else needs to run.
 - **Admins:** admin accounts manage accounts (inviting, creating,
   disabling, deleting, setting passwords) and storage quotas, and can see
   every library's name, owner, people and size, and delete it. They can't
@@ -44,8 +50,8 @@ quickly, and stores each file's full version history, conflicts included.
   request and response. The integration tests check every response
   against it.
 - **[api/PROTOCOL.md](api/PROTOCOL.md)** is how to use it: the sync loop,
-  the version rules, the Merkle hash format, chunking, sharing, errors and
-  limits.
+  the version rules, the Merkle hash format, chunking, sharing, tags, search,
+  errors and limits.
   Read it before writing a client.
 - **[api/testdata](api/testdata)** has test vectors for the Merkle hashes
   and the chunker. Every client must reproduce them exactly.

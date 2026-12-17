@@ -213,6 +213,7 @@ func New(d Deps) http.Handler {
 			})
 			sub.Route("/devices", func(s *AppRouter) { DeviceRoutes(s, deviceCtrl) })
 			sub.Get("/stars", libraryCtrls.star.List)
+			sub.Get("/search", controller.NewSearchController(service.NewSearchService(d.DB)).Search)
 			sub.Route("/libraries", func(s *AppRouter) {
 				LibraryRoutes(s, libraryCtrls, libraryGuards{
 					access:    middleware.RequireLibraryAccess(d.Libraries),

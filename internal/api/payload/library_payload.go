@@ -26,6 +26,7 @@ type LibraryInfo struct {
 	FileCount       int64       `json:"file_count"`
 	Owner           UserSummary `json:"owner"`
 	MemberCount     int64       `json:"member_count"`
+	Tags            []string    `json:"tags"`
 	CreatedAt       time.Time   `json:"created_at"`
 }
 
@@ -40,6 +41,17 @@ type CreateLibraryRequest struct {
 }
 
 // UpdateLibraryRequest is PATCH /libraries/{library_id}.
+// TagChangeRequest changes the tags on a library, directory or file
+// (PROTOCOL.md §19). The service checks the tags themselves.
+type TagChangeRequest struct {
+	Add    []string `json:"add" validate:"omitempty,max=32"`
+	Remove []string `json:"remove" validate:"omitempty,max=32"`
+}
+
+type ItemTagsResponse struct {
+	Tags []dto.TagUsage `json:"tags"`
+}
+
 type UpdateLibraryRequest struct {
 	Name string `json:"name" validate:"required,max=255"`
 }
@@ -84,6 +96,7 @@ func FromLibrary(l dto.Library) LibraryInfo {
 		FileCount:       l.FileCount,
 		Owner:           fromUser(l.Owner),
 		MemberCount:     l.MemberCount,
+		Tags:            l.Tags,
 		CreatedAt:       l.CreatedAt,
 	}
 }

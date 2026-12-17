@@ -30,8 +30,10 @@ type libraryGuards struct {
 // members. Tree mutations also need writer access and a registered,
 // non-revoked X-Device-ID, which becomes the events' origin. Content
 // uploads produce no events, so they need writer access but no device.
-// Renaming and deleting the library and managing its members need an
-// owner (PROTOCOL.md §16).
+// Renaming, tagging and deleting the library and managing its members
+// need an owner (PROTOCOL.md §16). Tags on directories and files emit
+// events, so they need a writer and a device like other tree mutations
+// (§19).
 func LibraryRoutes(r *AppRouter, c libraryControllers, g libraryGuards) {
 	requireWriter, requireDevice, uploadLimit, versionLimit := g.writer, g.device, g.upload, g.version
 	r.Get("/", c.library.List)
@@ -43,6 +45,8 @@ func LibraryRoutes(r *AppRouter, c libraryControllers, g libraryGuards) {
 		owner := lib.With(g.owner)
 		owner.Patch("/", c.library.Update)
 		owner.Delete("/", c.library.Delete)
+		owner.Patch("/tags", c.library.Tags)
+		lib.Get("/item-tags", c.library.ItemTags)
 		lib.Get("/members", c.library.Members)
 		owner.With(g.addMember).Post("/members", c.library.AddMember)
 		owner.Patch("/members/{user_id}", c.library.UpdateMember)
@@ -58,6 +62,7 @@ func LibraryRoutes(r *AppRouter, c libraryControllers, g libraryGuards) {
 		write.Delete("/directories/{directory_id}", c.directory.Delete)
 		write.Post("/directories/{directory_id}/restore", c.directory.Restore)
 		lib.Get("/directories/{directory_id}/children", c.directory.Children)
+		write.Patch("/directories/{directory_id}/tags", c.directory.Tags)
 
 		write.With(versionLimit).Post("/files", c.file.Create)
 		lib.Get("/files/{file_id}", c.file.Get)
@@ -67,6 +72,7 @@ func LibraryRoutes(r *AppRouter, c libraryControllers, g libraryGuards) {
 		write.With(versionLimit).Post("/files/{file_id}/versions", c.file.CreateVersion)
 		lib.Get("/files/{file_id}/versions", c.file.ListVersions)
 		lib.Get("/files/{file_id}/versions/{version_id}", c.file.GetVersion)
+		write.Patch("/files/{file_id}/tags", c.file.Tags)
 
 		// Stars are the caller's own bookmarks, not library data: readers
 		// can star too, and starring writes no event, so needs no device.

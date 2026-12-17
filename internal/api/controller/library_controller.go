@@ -126,3 +126,27 @@ func (c *LibraryController) RemoveMember(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
+
+// Tags handles PATCH /libraries/{library_id}/tags (owners): the
+// library's own tags.
+func (c *LibraryController) Tags(w http.ResponseWriter, r *http.Request) error {
+	_, in, err := parseTagChange(r, "")
+	if err != nil {
+		return err
+	}
+	library, err := c.libraries.ChangeTags(r.Context(), middleware.MustUserID(r), middleware.MustLibraryID(r), in)
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, payload.FromLibrary(library))
+}
+
+// ItemTags handles GET /libraries/{library_id}/item-tags: the tags on
+// the library's folders and files, most used first.
+func (c *LibraryController) ItemTags(w http.ResponseWriter, r *http.Request) error {
+	tags, err := c.libraries.ItemTags(r.Context(), middleware.MustLibraryID(r))
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, payload.ItemTagsResponse{Tags: tags})
+}

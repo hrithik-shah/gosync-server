@@ -76,6 +76,9 @@ func (s *LibraryService) List(ctx context.Context, userID uuid.UUID) ([]dto.Libr
 	for i, r := range rows {
 		out[i] = r.toDTO(s.quota)
 	}
+	if err := withLibraryTags(s.db.WithContext(ctx), out); err != nil {
+		return nil, apperror.Internal("failed to list libraries", err)
+	}
 	return out, nil
 }
 
@@ -95,7 +98,11 @@ func (s *LibraryService) get(db *gorm.DB, userID, libraryID uuid.UUID) (dto.Libr
 	if len(rows) == 0 {
 		return dto.Library{}, apperror.NotFound("library not found")
 	}
-	return rows[0].toDTO(s.quota), nil
+	out := []dto.Library{rows[0].toDTO(s.quota)}
+	if err := withLibraryTags(db, out); err != nil {
+		return dto.Library{}, apperror.Internal("failed to get library", err)
+	}
+	return out[0], nil
 }
 
 // LibraryRole returns the user's role in the library, or a not-found

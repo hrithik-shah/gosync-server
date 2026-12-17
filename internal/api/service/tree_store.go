@@ -429,6 +429,10 @@ func filesToDTO(db *gorm.DB, rows []models.File) ([]dto.File, error) {
 	for _, h := range heads {
 		byFile[h.FileID] = append(byFile[h.FileID], versions[h.VersionID])
 	}
+	tags, err := tagsOn(db, "file_id", ids)
+	if err != nil {
+		return nil, err
+	}
 	for i, f := range rows {
 		hs := byFile[f.ID]
 		sortVersions(hs)
@@ -440,6 +444,7 @@ func filesToDTO(db *gorm.DB, rows []models.File) ([]dto.File, error) {
 			Heads:      hs,
 			Conflict:   len(hs) > 1,
 			MerkleHash: f.MerkleHash,
+			Tags:       orEmpty(tags[f.ID]),
 			CreatedAt:  f.CreatedAt.UTC(),
 			UpdatedSeq: f.UpdatedSeq,
 			DeletedAt:  utcPtr(f.DeletedAt),
@@ -509,6 +514,7 @@ func toDirectoryDTO(d *models.Directory) dto.Directory {
 		MerkleHash: d.MerkleHash,
 		Size:       d.Size,
 		FileCount:  d.FileCount,
+		Tags:       []string{}, // directoriesToDTO fills them in
 		CreatedAt:  d.CreatedAt.UTC(),
 		UpdatedSeq: d.UpdatedSeq,
 		DeletedAt:  utcPtr(d.DeletedAt),

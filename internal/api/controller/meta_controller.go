@@ -44,6 +44,8 @@ func (c *MetaController) Protocol(w http.ResponseWriter, r *http.Request) error 
 		EventReplayThreshold: config.EventReplayThreshold,
 		MaxFileSize:          c.maxFileSize,
 		MaxMissingBatch:      config.MaxMissingBatch,
+		MaxTagBytes:          config.MaxTagBytes,
+		MaxTags:              config.MaxTags,
 
 		ChunkScheme:            chunker.Scheme,
 		ChunkMinSize:           chunker.MinSize,

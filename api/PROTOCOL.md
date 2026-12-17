@@ -73,6 +73,8 @@ Clients apply events in `seq` order and MUST make applying an event idempotent: 
 | `dir_restored` | Recreate the directory, then fetch its subtree with `POST /sync/tree` starting at `dir_id`. |
 | `file_restored` | Recreate the file with the given `heads`. |
 | `version_created` | Add `version`; set the file's heads to `heads`. If `squashed_version_id` is set, drop that version from the history you show (§13.5). |
+| `dir_tagged` / `file_tagged` | Add `tags` to the item's tags, after the ones it has (§19). A client that doesn't show tags MAY skip these. |
+| `dir_untagged` / `file_untagged` | Remove `tags` from the item's tags. |
 | Unknown type | Skip it and advance the cursor. A client that cares SHOULD schedule a Merkle sync. |
 
 - **Own events:** a client MAY skip events whose `device_id` is its own, since it already applied the change locally, but it MUST still advance its cursor past them.
@@ -230,8 +232,9 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 |---|---|---|
 | 400 | `invalid_request` | Malformed body or parameter. When one field is at fault, `details: {field, rule}`, where `field` is the JSON path (e.g. `version.size`) and `rule` the failed check (e.g. `required`, `uuid`, `type`) |
 | 400 | `invalid_name` | Name rule violation (§1) |
+| 400 | `invalid_tag` | Tag rule violation, or too many tags (§19). `details: {field, rule}`, `field` being `add` or `remove` |
 | 400 | `invalid_parent` | A version parent doesn't belong to the file |
-| 400 | `invalid_target` | Operation not allowed on this item (e.g. moving the root) |
+| 400 | `invalid_target` | Operation not allowed on this item (e.g. moving or tagging the root) |
 | 400 | `missing_device_id` | Mutation without `X-Device-ID` |
 | 400 | `content_mismatch` | Uploaded bytes don't hash to the URL's hash, or their length differs from `Content-Length`. Nothing was stored. `details: {actual_hash, actual_size}` |
 | 401 | `unauthorized` | `details.reason`: `token_expired` (refresh, then retry; for a download link, get a new link), `invalid_token` or `missing_token` (log in again), `invalid_credentials` (login: wrong email or password, never says which), or for a sign-in code (§18.6), `invalid_code` (wrong code; `details.attempts_left`) or `invalid_challenge` (sign in again). Has a `WWW-Authenticate: Bearer` header |
@@ -252,8 +255,8 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | 409 | `id_conflict` | Client ID reused with a different body |
 | 409 | `cycle` | Moving a directory into its own subtree |
 | 409 | `parent_deleted` | Target parent is a tombstone |
-| 409 | `file_deleted` | New version, rename or move on a deleted file. Restore it first |
-| 409 | `directory_deleted` | Rename or move of a deleted directory. Restore it first |
+| 409 | `file_deleted` | New version, rename, move or tag change on a deleted file. Restore it first |
+| 409 | `directory_deleted` | Rename, move or tag change on a deleted directory. Restore it first |
 | 409 | `content_missing` | The version's content isn't uploaded to this library (§10.1). `details.missing` lists the hashes. Upload them, then retry |
 | 409 | `file_conflict` | `GET /files/{id}/content` on a file with several heads. `details.heads` lists their version IDs; download each by version |
 | 409 | `last_owner` | The change would leave a library without an owner (§16.2) |
@@ -289,6 +292,8 @@ Body: `{"error": "<message>", "code": "<code>", "details": {…}, "request_id": 
 | Versions of one file from one device (`min_version_interval_ms`) | One per 2 seconds (`MIN_VERSION_INTERVAL`, §13.6) |
 | Oldest version that can be squashed (`max_squash_window_seconds`) | 24 hours (`MAX_SQUASH_WINDOW`, §13.5) |
 | Hashes per `POST /blobs/missing` (`max_missing_batch`) | 1000 |
+| One tag (`max_tag_bytes`) | 64 bytes (§19) |
+| Tags on one library, directory or file, and in one change (`max_tags`) | 32 |
 | Library quota | Unlimited (`LIBRARY_QUOTA`); each library reports its own as `quota_bytes` |
 | Account quota | Unlimited (`USER_QUOTA`), unless an admin sets another for the account (§18.3) |
 | Uploaded content no version uses | Collected after 24 hours (`BLOB_GC_GRACE`) |
@@ -538,8 +543,8 @@ Owners delete a library with `DELETE /libraries/{id}`, for every member at once:
 | Role | Can |
 |---|---|
 | `reader` | Read and sync everything; star; list members; leave |
-| `writer` | What a reader can, plus change the tree and upload content |
-| `owner` | What a writer can, plus rename or delete the library and manage members |
+| `writer` | What a reader can, plus change the tree, tag directories and files (§19) and upload content |
+| `owner` | What a writer can, plus rename, tag or delete the library and manage members |
 
 - `GET /libraries/{id}/members` lists members, owners first. Any member may.
 - `POST /libraries/{id}/members` with `{email, role}` shares the library with that account. The email is matched case-insensitively. No account with it is `404 not_found` (`details.field` = `email`), and a member already is `409 already_member`. Since each try says whether an account exists, this is limited per user (20 at once, then 10 a minute), and `429` past it.
@@ -654,3 +659,65 @@ An account can ask for a code at every sign-in, emailed to its address: a second
 - `POST /auth/login/code` with `{challenge, code}` (and `refresh_in_cookie`, as for login) answers the tokens. A wrong code answers `401 unauthorized` with `details.reason` = `invalid_code` and `details.attempts_left`. After 5 wrong codes, after 10 minutes, or once used, the challenge answers `invalid_challenge`: sign in again. A disabled account gets `403 account_disabled` here too.
 - The code is for signing in only: refreshing (§11.1) needs none, so a signed-in device stays signed in. Only the code's hash is stored, keyed with the challenge, which only the client has.
 - An admin can turn an account's codes off (`PATCH /admin/users/{id}` with `two_factor: false`), for someone who lost access to their email. A server whose email is turned off asks no account for codes: they sign in with the password alone, and the server logs a warning at start.
+
+## 19. Tags
+
+Libraries, directories and files can carry tags: short labels such as `invoices` or `Q3`. Tags are library data, like names: every member sees them in `Library.tags`, `Directory.tags` and `File.tags`, each in the order the tags were added.
+
+### 19.1 Changing tags
+
+`PATCH /libraries/{id}/directories/{id}/tags`, `PATCH …/files/{id}/tags` and, for the library itself, `PATCH /libraries/{id}/tags` take `{add, remove}`, either list optional but not both. The server removes, then adds, and answers the item as it is now: a `DirectoryMutation`, `FileMutation` or `Library`.
+
+- **Who:** writers and owners change tags on directories and files, with an `X-Device-ID` like any tree mutation. Only owners change the library's own tags, which needs no device. Readers see tags but change none (`403 forbidden`).
+- **Tags:** the server trims each tag and puts it in NFC. A tag is then 1–64 bytes of UTF-8 with no commas or control characters, or the answer is `400 invalid_tag`. Unlike an item's name (§1), a tag is never part of a path, so the server normalizes it rather than refusing it, and the response says how it was stored.
+- **Case:** tags are matched without regard to case. Adding a tag the item has in any case changes nothing; removing one removes it in whatever case it has; a tag both added and removed in one request is `400 invalid_tag`. A tag new to a directory or file takes the spelling the library's directories and files already use, so `work` added where `Work` is in use becomes `Work`.
+- **Limits:** at most 32 tags on one item, and 32 in each list of a change (`max_tags`).
+- **Where not:** the root directory can't be tagged (`400 invalid_target`): tag the library. A deleted item can't be tagged (`409 file_deleted` or `409 directory_deleted`); it keeps its tags, which come back with it when it is restored.
+
+### 19.2 Syncing tags
+
+Changing a directory's or file's tags emits `*_untagged` with the tags removed, then `*_tagged` with the tags added, in the change's transaction (§3.1). A change that changes nothing emits nothing and answers the item's `updated_seq` as `seq`. The library's own tags emit nothing, like its name: clients see them in `GET /libraries`.
+
+Tags are not part of the item's synced state:
+
+- They are not in any Merkle hash (§5), and changing them doesn't change the item's `updated_seq`, so a tag change never makes an `If-Match` fail.
+- Clients that don't show tags skip the events, as they skip any type they don't know (§3.2), and need no Merkle sync for them.
+- A Merkle walk can't see a tag change, and `/sync/tree` entries carry no tags. A client that shows tags and resyncs by a walk (§4.3) reads them again from `GET …/directories/{id}/children` or `GET` on the item.
+
+`GET /libraries/{id}/item-tags` lists every tag on the library's live directories and files with how many have each, most used first. It is for suggesting tags as people type.
+
+## 20. Search
+
+`GET /search` finds live directories and files in every library the caller is a member of, or with `library_id`, in that one. Readers search like owners: search finds only what the caller could list. Deleted items and library roots are never found.
+
+### 20.1 What to search for
+
+Give at least one of these; an item must match every one given (`400 invalid_request` with `rule: required` otherwise).
+
+- **`q`, the name:** each word of `q` must appear somewhere in the item's name, without regard to case: `inv 2026` finds `Invoices 2026` and `2026 invoice.pdf`. At least one word must be 3 characters or more (`rule: min_length`), so the server's name index can serve it. `q` is at most 200 bytes. `%`, `_` and `\` match themselves.
+- **`tag`, tags:** the item must have every tag given, matched without regard to case (§19). Repeat the parameter for more, up to 10. Tags are normalized as when they're added, so a tag that couldn't be added is `400 invalid_tag`. A directory's tags don't apply to what is in it.
+- **`type`, the kind of item:** `folder` finds directories only. The others find files by the extension of their name, which is what follows the name's last `.`, in any case. A name whose only `.` comes first (`.bashrc`) has none.
+
+  | Type           | Extensions                                                                                  |
+  |----------------|---------------------------------------------------------------------------------------------|
+  | `document`     | doc, docx, odt, rtf, pages, epub, wpd                                                       |
+  | `pdf`          | pdf                                                                                         |
+  | `spreadsheet`  | xls, xlsx, xlsm, ods, csv, tsv, numbers                                                     |
+  | `presentation` | ppt, pptx, odp, key                                                                         |
+  | `image`        | jpg, jpeg, png, gif, webp, heic, heif, avif, bmp, tif, tiff, svg, ico, psd, and camera raw (raw, dng, cr2, cr3, nef, arw, orf, rw2) |
+  | `video`        | mp4, m4v, mov, avi, mkv, webm, wmv, flv, mpg, mpeg, 3gp, mts, m2ts                          |
+  | `audio`        | mp3, m4a, aac, wav, flac, ogg, oga, opus, aif, aiff, wma, alac, mid, midi                   |
+  | `archive`      | zip, tar, gz, tgz, bz2, xz, zst, 7z, rar, dmg, iso                                          |
+  | `text`         | txt, md, markdown, rst, log, org, tex                                                       |
+  | `code`         | source files and configuration: go, js, ts, py, swift, json, yaml, html, css, sql and more  |
+
+  `internal/api/service/search.go` holds the full lists. The type is taken from the name only, never from the content.
+- **`ext`, one extension:** `ext=psd` finds files whose extension is `psd`, in any case; a leading `.` is ignored. With `type`, a file must match both, so an extension of another type finds nothing.
+
+### 20.2 Results
+
+Results are `SearchResult`s: the item, as a `Directory` or `File` with its tags, and its `path` from the library's root down to its parent, as starred items have (§12). With `q`, the best matches come first: an item named exactly `q`, then names starting with `q`, then by how closely a part of the name matches it. Ties, and every search without `q`, are by name without regard to case, then byte by byte.
+
+Pages are `limit` long (default 50, at most 200), and `next_cursor` gets the next. A search returns at most its first 1000 results: past them, `next_cursor` is `null`. Narrow the search instead.
+
+A cursor counts results, so an item added, renamed or deleted between pages can move others across a page's edge: one may appear twice or be missed. Search answers what was true when each page was read; the sync protocol, not search, is how a client keeps its copy of the tree.

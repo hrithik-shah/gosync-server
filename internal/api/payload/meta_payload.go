@@ -9,6 +9,9 @@ type ProtocolInfo struct {
 	EventReplayThreshold int    `json:"event_replay_threshold"`
 	MaxFileSize          int64  `json:"max_file_size"`
 	MaxMissingBatch      int    `json:"max_missing_batch"`
+	// Tags (PROTOCOL.md §19): bytes in one tag, and tags on one item.
+	MaxTagBytes int `json:"max_tag_bytes"`
+	MaxTags     int `json:"max_tags"`
 
 	// Chunking and versions (PROTOCOL.md §13).
 	ChunkScheme            string `json:"chunk_scheme"`

@@ -30,7 +30,11 @@ func (s *DirectoryService) Get(ctx context.Context, libraryID, id uuid.UUID) (dt
 	if d == nil {
 		return dto.Directory{}, apperror.NotFound("directory not found")
 	}
-	return toDirectoryDTO(d), nil
+	out, err := directoryDTO(s.store.db.WithContext(ctx), d)
+	if err != nil {
+		return dto.Directory{}, apperror.Internal("failed to load directory", err)
+	}
+	return out, nil
 }
 
 // Create makes a directory under the client-chosen ID. A retry with the
@@ -112,8 +116,8 @@ func replayDirectoryCreate(w *libraryTx, d *models.Directory, in dto.CreateDirec
 		return conflict
 	}
 	out.Seq = d.CreatedSeq
-	out.Directory = toDirectoryDTO(d)
-	return nil
+	out.Directory, err = directoryDTO(w.tx, d)
+	return err
 }
 
 // Update renames and/or moves a directory. A rename and a move in one
@@ -139,7 +143,7 @@ func (s *DirectoryService) Update(ctx context.Context, libraryID, deviceID, id u
 			return apperror.InvalidTarget("the root directory can't be renamed or moved")
 		}
 		if in.IfMatch != nil && *in.IfMatch != d.UpdatedSeq {
-			return apperror.PreconditionFailed(toDirectoryDTO(d))
+			return preconditionFailed(w, d)
 		}
 		if d.DeletedAt != nil {
 			return apperror.DirectoryDeleted()
@@ -155,8 +159,9 @@ func (s *DirectoryService) Update(ctx context.Context, libraryID, deviceID, id u
 		}
 		renamed, moved := newName != d.Name, newParent != oldParent
 		if !renamed && !moved {
-			out.Seq, out.Directory = d.UpdatedSeq, toDirectoryDTO(d)
-			return nil
+			out.Seq = d.UpdatedSeq
+			out.Directory, err = directoryDTO(w.tx, d)
+			return err
 		}
 
 		if moved {
@@ -217,11 +222,12 @@ func (s *DirectoryService) Delete(ctx context.Context, libraryID, deviceID, id u
 			return apperror.InvalidTarget("the root directory can't be deleted")
 		}
 		if d.DeletedAt != nil {
-			out.Seq, out.Directory = *d.DeletedSeq, toDirectoryDTO(d)
-			return nil
+			out.Seq = *d.DeletedSeq
+			out.Directory, err = directoryDTO(w.tx, d)
+			return err
 		}
 		if ifMatch != nil && *ifMatch != d.UpdatedSeq {
-			return apperror.PreconditionFailed(toDirectoryDTO(d))
+			return preconditionFailed(w, d)
 		}
 
 		seq := w.nextSeq()
@@ -274,8 +280,9 @@ func (s *DirectoryService) Restore(ctx context.Context, libraryID, deviceID, id 
 			return apperror.NotFound("directory not found")
 		}
 		if d.DeletedAt == nil {
-			out.Seq, out.Directory = d.UpdatedSeq, toDirectoryDTO(d)
-			return nil
+			out.Seq = d.UpdatedSeq
+			out.Directory, err = directoryDTO(w.tx, d)
+			return err
 		}
 
 		parent, name := *d.ParentID, d.Name
@@ -394,8 +401,12 @@ func (s *DirectoryService) ListChildren(ctx context.Context, libraryID, id uuid.
 		if err := db.Raw(`SELECT * FROM directories WHERE id IN ?`, dirIDs).Scan(&ds).Error; err != nil {
 			return dto.ChildPage{}, apperror.Internal("failed to load directories", err)
 		}
-		for i := range ds {
-			dirs[ds[i].ID] = toDirectoryDTO(&ds[i])
+		converted, err := directoriesToDTO(db, ds)
+		if err != nil {
+			return dto.ChildPage{}, apperror.Internal("failed to load directories", err)
+		}
+		for _, d := range converted {
+			dirs[d.ID] = d
 		}
 	}
 	files := map[uuid.UUID]dto.File{}
@@ -430,6 +441,16 @@ func loadDirectoryInto(w *libraryTx, id uuid.UUID, dst *dto.Directory) error {
 	if err != nil {
 		return err
 	}
-	*dst = toDirectoryDTO(d)
-	return nil
+	*dst, err = directoryDTO(w.tx, d)
+	return err
+}
+
+// preconditionFailed reports a failed If-Match with the directory as it
+// is now.
+func preconditionFailed(w *libraryTx, d *models.Directory) error {
+	current, err := directoryDTO(w.tx, d)
+	if err != nil {
+		return err
+	}
+	return apperror.PreconditionFailed(current)
 }

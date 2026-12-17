@@ -159,3 +159,37 @@ func createdStatus(created bool) int {
 	}
 	return http.StatusOK // idempotent replay
 }
+
+// Tags handles PATCH /libraries/{library_id}/directories/{directory_id}/tags.
+func (c *DirectoryController) Tags(w http.ResponseWriter, r *http.Request) error {
+	id, in, err := parseTagChange(r, "directory_id")
+	if err != nil {
+		return err
+	}
+	out, err := c.dirs.ChangeTags(r.Context(), middleware.MustLibraryID(r), middleware.MustDeviceID(r), id, in)
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, out)
+}
+
+// parseTagChange reads a tag change: the item ID, if idParam is set,
+// and the body, which needs add or remove.
+func parseTagChange(r *http.Request, idParam string) (uuid.UUID, dto.TagChange, error) {
+	var id uuid.UUID
+	if idParam != "" {
+		var err error
+		if id, err = httputil.ParseUUIDParam(r, idParam); err != nil {
+			return uuid.Nil, dto.TagChange{}, err
+		}
+	}
+	var req payload.TagChangeRequest
+	if err := httputil.DecodeAndValidate(r, &req); err != nil {
+		return uuid.Nil, dto.TagChange{}, err
+	}
+	if req.Add == nil && req.Remove == nil {
+		return uuid.Nil, dto.TagChange{}, apperror.BadRequest("add or remove is required").
+			WithDetail("rule", "min_properties")
+	}
+	return id, dto.TagChange{Add: req.Add, Remove: req.Remove}, nil
+}

@@ -23,6 +23,10 @@ const (
 	EventFileDeleted    EventType = "file_deleted"
 	EventFileRestored   EventType = "file_restored"
 	EventVersionCreated EventType = "version_created"
+	EventDirTagged      EventType = "dir_tagged"
+	EventDirUntagged    EventType = "dir_untagged"
+	EventFileTagged     EventType = "file_tagged"
+	EventFileUntagged   EventType = "file_untagged"
 )
 
 // Event is one entry in a library's log. (LibraryID, Seq) is the key.

@@ -147,3 +147,16 @@ func (c *FileController) GetVersion(w http.ResponseWriter, r *http.Request) erro
 	}
 	return httputil.WriteJSON(w, http.StatusOK, v)
 }
+
+// Tags handles PATCH /libraries/{library_id}/files/{file_id}/tags.
+func (c *FileController) Tags(w http.ResponseWriter, r *http.Request) error {
+	id, in, err := parseTagChange(r, "file_id")
+	if err != nil {
+		return err
+	}
+	out, err := c.files.ChangeTags(r.Context(), middleware.MustLibraryID(r), middleware.MustDeviceID(r), id, in)
+	if err != nil {
+		return err
+	}
+	return httputil.WriteJSON(w, http.StatusOK, out)
+}

@@ -19,6 +19,7 @@ type Code string
 const (
 	CodeInvalidRequest      Code = "invalid_request"
 	CodeInvalidName         Code = "invalid_name"
+	CodeInvalidTag          Code = "invalid_tag"
 	CodeInvalidParent       Code = "invalid_parent"
 	CodeInvalidTarget       Code = "invalid_target"
 	CodeMissingDeviceID     Code = "missing_device_id"
@@ -158,6 +159,10 @@ func Unavailable(msg string, err error) *AppError {
 
 func InvalidName(msg string) *AppError {
 	return New(http.StatusBadRequest, CodeInvalidName, msg)
+}
+
+func InvalidTag(msg string) *AppError {
+	return New(http.StatusBadRequest, CodeInvalidTag, msg)
 }
 
 func InvalidParent(msg string) *AppError {
